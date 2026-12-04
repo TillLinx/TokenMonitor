@@ -1,34 +1,37 @@
 """Frameless usage card for the tray widget.
 
-The card is a WebView2 window drawn with HTML/CSS. It is created hidden at
-startup; the tray's default action shows it near the cursor. The page asks
-the small JS API for state and polls it while visible, so refreshes and a
-login in progress show up without extra cross-thread calls.
+The card is a WebView2 window drawn with HTML/CSS. It is created on the first
+tray click rather than at startup: WebView2 initialization costs seconds and
+tens of megabytes, and the tray icon must not wait for it. The page asks the
+small JS API for state and polls it while visible, so refreshes and a login in
+progress show up without extra cross-thread calls.
 """
 from __future__ import annotations
 
 import ctypes
-import sys
+import logging
+import os
 import threading
 import time
 import webbrowser
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-import webview
+from providers import ALERT_PCT, WARN_PCT
+
+log = logging.getLogger("tokenmonitor")
 
 CARD_WIDTH = 380
 CARD_HEIGHT = 300
 # Measured by dragging the real window on the user's display: the window
 # left/top sits 363px left of the work-area right and 259px above its
-# bottom. The window rect is 364x261, so the visible card ends flush with
-# the screen/taskbar edge (1-2px overhang hidden by the edge).
+# bottom, so the visible card ends flush with the screen/taskbar edge.
 ANCHOR_RIGHT_GAP = 363
 ANCHOR_BOTTOM_GAP = 259
 DEFAULT_DETAILS_URL = (
     "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal?commonbuy=1"
 )
-_CURRENCY_SYMBOLS = {"USD": "$", "CNY": "\u00a5", "EUR": "\u20ac", "GBP": "\u00a3", "JPY": "\u00a5"}
 
 
 class _POINT(ctypes.Structure):
@@ -53,24 +56,10 @@ class _MONITORINFO(ctypes.Structure):
     ]
 
 
-def status_color(pct: float) -> str:
-    if pct >= 85:
-        return "#ef4444"
-    if pct >= 60:
-        return "#f59e0b"
-    return "#5eead4"
-
-
-def bar_fill(pct: float, total: int = 40) -> int:
-    return max(0, min(total, int(round(pct / 100.0 * total))))
-
-
-def reset_in(reset_ms: float | None) -> str:
-    if not reset_ms:
-        return ""
-    secs = int(reset_ms / 1000.0 - time.time())
-    if secs <= 0:
+def _span(seconds: float) -> str:
+    if seconds <= 0:
         return "soon"
+    secs = int(seconds)
     days, rem = divmod(secs, 86400)
     hours, rem = divmod(rem, 3600)
     mins = rem // 60
@@ -83,6 +72,12 @@ def reset_in(reset_ms: float | None) -> str:
     return "soon"
 
 
+def reset_in(reset_ms: float | None) -> str:
+    if not reset_ms:
+        return ""
+    return _span(reset_ms / 1000.0 - time.time())
+
+
 def reset_at(reset_ms: float | None) -> str:
     if not reset_ms:
         return ""
@@ -92,24 +87,24 @@ def reset_at(reset_ms: float | None) -> str:
         return ""
 
 
-def generic_value(snap: Any) -> str:
-    if snap is None or not snap.ok or snap.primary is None:
-        return "-"
-    if snap.unit == "percent":
-        return f"{snap.primary:.0f}%"
-    if snap.unit in _CURRENCY_SYMBOLS:
-        return f"{_CURRENCY_SYMBOLS[snap.unit]}{snap.primary:,.2f}"
-    return f"{snap.primary:g}"
-
-
 def _pick_snapshot(app: Any) -> tuple[str | None, Any]:
     visible = [(name, snap) for name, snap in getattr(app, "snapshots", []) if not snap.hidden]
-    bailian = [(name, snap) for name, snap in visible if snap.windows]
-    if bailian:
-        return bailian[0]
-    if visible:
-        return visible[0]
-    return None, None
+    for name, snap in visible:
+        if snap.windows:
+            return name, snap
+    return visible[0] if visible else (None, None)
+
+
+def _storage_path() -> str:
+    """Persistent WebView2 profile folder.
+
+    pywebview's default private mode hands WebView2 a temp folder that is
+    deleted right after it is created, which makes initialization take about
+    9s instead of 2s and can abort it outright.
+    """
+    base = Path(os.environ.get("APPDATA") or Path.home()) / "TokenMonitor"
+    base.mkdir(parents=True, exist_ok=True)
+    return str(base / "webview")
 
 
 class _JsApi:
@@ -142,6 +137,21 @@ class UsageWindow:
         self._hwnd = 0
         self._ignore_until = 0.0
         self._watch_stop = threading.Event()
+        self._want_show = threading.Event()
+        self._window: Any = None
+
+    # ----- lifecycle -----
+    def start(self) -> None:
+        """Own the main thread until the app quits.
+
+        The window is created only once something asks for it, so a run that
+        never opens the card never loads WebView2.
+        """
+        while not self._want_show.wait(0.25):
+            if self.app.is_stopping():
+                return
+        import webview
+
         window = webview.create_window(
             "Token Monitor",
             html=_HTML,
@@ -159,23 +169,25 @@ class UsageWindow:
         )
         if window is None:
             raise RuntimeError("could not create the usage window")
-        self._window: webview.Window = window
+        self._window = window
+        webview.start(
+            self._on_start,
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=_storage_path(),
+        )
 
-    # ----- lifecycle -----
-    def start(self, on_ready) -> None:
-        webview.start(lambda: self._on_start(on_ready), gui="edgechromium")
-
-    def _on_start(self, on_ready) -> None:
+    def _on_start(self) -> None:
         self._ready = True
         self._apply_style()
         threading.Thread(target=self._focus_watch, daemon=True).start()
-        try:
-            on_ready()
-        except Exception as exc:
-            print(f"GUI ready hook failed: {exc}", file=sys.stderr)
+        if self._want_show.is_set():
+            threading.Timer(0.1, self.show).start()
 
     def show(self) -> None:
         if not self._ready:
+            # The main thread creates the window and shows it when ready.
+            self._want_show.set()
             return
         try:
             self._position()
@@ -191,14 +203,17 @@ class UsageWindow:
                     pass
             self.notify()
         except Exception:
+            log.warning("show card failed", exc_info=True)
             self._visible = False
 
     def hide(self) -> None:
         self._visible = False
+        if self._window is None:
+            return
         try:
             self._window.hide()
         except Exception:
-            pass
+            log.warning("hide card failed", exc_info=True)
 
     def toggle(self) -> None:
         if self._visible:
@@ -209,6 +224,8 @@ class UsageWindow:
     def destroy(self) -> None:
         self._visible = False
         self._watch_stop.set()
+        if self._window is None:
+            return
         try:
             self._window.destroy()
         except Exception:
@@ -219,7 +236,7 @@ class UsageWindow:
         tray flyout's click-outside behavior. The short grace period lets
         show() take focus before the first check."""
         user32 = ctypes.windll.user32
-        while not self._watch_stop.wait(0.15):
+        while not self._watch_stop.wait(0.15 if self._visible else 1.0):
             if not (self._visible and self._hwnd):
                 continue
             if time.time() < self._ignore_until:
@@ -233,18 +250,17 @@ class UsageWindow:
                 self.hide()
 
     def notify(self) -> None:
-        if not (self._visible and self._ready):
+        if not (self._visible and self._ready and self._window is not None):
             return
         try:
             self._window.evaluate_js("window.loadUsage && window.loadUsage()")
         except Exception:
-            pass
+            log.warning("card refresh push failed", exc_info=True)
 
     # ----- positioning / native styling -----
     def _position(self) -> None:
         """Anchor to the bottom-right of the monitor containing the cursor,
-        like a Windows tray flyout. The work area already excludes the
-        taskbar; 8px keeps the card off the screen and taskbar edges."""
+        like a Windows tray flyout."""
         user32 = ctypes.windll.user32
         point = _POINT()
         if not user32.GetCursorPos(ctypes.byref(point)):
@@ -270,7 +286,7 @@ class UsageWindow:
         try:
             self._window.move(x, y)
         except Exception:
-            pass
+            log.warning("card move failed", exc_info=True)
 
     def _native_handle(self) -> int:
         try:
@@ -305,7 +321,7 @@ class UsageWindow:
                 0x0001 | 0x0002 | 0x0020,  # NOSIZE | NOMOVE | FRAMECHANGED
             )
         except Exception:
-            pass
+            log.warning("card styling failed", exc_info=True)
 
     # ----- data / actions -----
     def _details_url(self) -> str:
@@ -322,16 +338,22 @@ class UsageWindow:
     def state(self) -> dict[str, Any]:
         app = self.app
         name, snap = _pick_snapshot(app)
-        if name is None and hasattr(app, "_bailian_cfg"):
-            try:
-                cfg = app._bailian_cfg()
-            except Exception:
-                cfg = None
-            if cfg is not None:
-                name = cfg.get("name") or "Bailian Token Plan"
+        error = None
+        if snap is None:
+            # A hidden provider still carries the reason it is hidden, and
+            # that reason is what the user needs to act on.
+            reasons = [s.error for _, s in getattr(app, "snapshots", []) if s.error]
+            error = reasons[0] if reasons else None
+            if name is None:
+                name = self._configured_name()
+        elif not snap.ok:
+            error = snap.error or "Unavailable"
+        if error is None:
+            error = getattr(app, "_last_reload_error", None)
+
         windows: list[dict[str, Any]] = []
         if snap is not None:
-            for item in getattr(snap, "windows", []) or []:
+            for item in snap.windows or []:
                 reset_ms = item.get("reset_ms")
                 windows.append({
                     "label": str(item.get("label") or "Quota"),
@@ -340,27 +362,30 @@ class UsageWindow:
                     "resetIn": reset_in(reset_ms),
                     "resetAt": reset_at(reset_ms),
                 })
-        error = None
-        if snap is not None and not snap.ok:
-            error = snap.error or "Unavailable"
-        if error is None and getattr(app, "_last_reload_error", None):
-            error = app._last_reload_error
-        message = ""
-        if snap is None:
-            message = "No provider configured" if not error else ""
+
         return {
             "ok": bool(snap is not None and snap.ok),
+            "stale": bool(snap is not None and snap.stale),
             "name": name or "Token Monitor",
             "error": error,
-            "message": message,
+            "message": "No provider configured" if snap is None and not error else "",
             "windows": windows,
+            "thresholds": {"warn": WARN_PCT, "alert": ALERT_PCT},
             "loginRunning": bool(getattr(app, "_bailian_login_running", False)),
             "loginError": getattr(app, "_bailian_login_error", None),
             "hasDetails": bool(self._details_url()),
-            "value": generic_value(snap),
-            "detail": getattr(snap, "detail", "") if snap is not None else "",
-            "unit": getattr(snap, "unit", "") if snap is not None else "",
         }
+
+    def _configured_name(self) -> str | None:
+        if not hasattr(self.app, "_bailian_cfg"):
+            return None
+        try:
+            cfg = self.app._bailian_cfg()
+        except Exception:
+            return None
+        if cfg is None:
+            return None
+        return str(cfg.get("name") or "Bailian Token Plan")
 
     def refresh(self) -> None:
         try:
@@ -484,8 +509,9 @@ _HTML = """<!doctype html>
     }[c]));
   }
   function colorFor(pct) {
-    if (pct >= 85) return '#ef4444';
-    if (pct >= 60) return '#f59e0b';
+    const t = (state.current && state.current.thresholds) || { warn: 60, alert: 85 };
+    if (pct >= t.alert) return '#ef4444';
+    if (pct >= t.warn) return '#f59e0b';
     return '#5eead4';
   }
   function barHtml(pct) {
@@ -497,6 +523,13 @@ _HTML = """<!doctype html>
     }
     return '<div class="bar">' + out + '</div>';
   }
+  function actionHtml(s) {
+    if (s.loginRunning) return '<div class="muted">Waiting for browser login...</div>';
+    if (/session expired|bl auth login/i.test(s.error || '')) {
+      return '<button class="primary" onclick="login()">Login</button>';
+    }
+    return '<button class="primary" onclick="refresh()">Retry</button>';
+  }
   function render(s) {
     state.current = s;
     document.getElementById('provider').textContent = s.name || 'Token Monitor';
@@ -504,17 +537,19 @@ _HTML = """<!doctype html>
     const primary = windows.find(w => w.primary) || windows[0];
     const pct = primary ? primary.pct : 0;
     const dot = document.getElementById('dot');
-    dot.style.background = s.ok ? colorFor(pct) : '#ef4444';
-    dot.style.boxShadow = '0 0 8px ' + (s.ok ? colorFor(pct) : '#ef4444') + '44';
-    const content = document.getElementById('content');
-    if (s.ok && primary) {
+    const dotColor = s.ok ? colorFor(pct) : '#ef4444';
+    dot.style.background = dotColor;
+    dot.style.boxShadow = '0 0 8px ' + dotColor + '44';
+
+    let html = '';
+    if (primary && (s.ok || s.stale)) {
       const remaining = Math.max(0, 100 - pct);
       const others = windows.filter(w => w !== primary);
       const resetText = primary.resetIn
         ? 'Resets in ' + esc(primary.resetIn) +
           (primary.resetAt ? ' &middot; ' + esc(primary.resetAt) : '')
         : (primary.resetAt ? 'Resets ' + esc(primary.resetAt) : 'Reset time unavailable');
-      content.innerHTML =
+      html +=
         '<div class="section-head"><span>Plan Credits</span><span class="muted">Remaining ' +
           remaining.toFixed(2) + '%</span></div>' +
         '<div class="big">' + Number(pct).toFixed(2) + '<span class="unit">% used</span></div>' +
@@ -523,27 +558,16 @@ _HTML = """<!doctype html>
         (others.length ? '<div class="others">' + others.map(w =>
           '<div><span>' + esc(w.label) + '</span><span class="muted">' +
           Number(w.pct).toFixed(2) + '%</span></div>').join('') + '</div>' : '');
-    } else if (s.ok) {
-      content.innerHTML =
-        '<div class="section-head"><span>Current usage</span></div>' +
-        '<div class="big">' + esc(s.value) + '</div>' +
-        '<div class="muted">' + esc(s.detail || '') + '</div>';
     } else {
-      const loginHint = /session expired|bl auth login/i.test(s.error || '');
-      let action = '';
-      if (s.loginRunning) {
-        action = '<div class="muted">Waiting for browser login...</div>';
-      } else if (loginHint) {
-        action = '<button class="primary" onclick="login()">Login</button>';
-      } else {
-        action = '<button class="primary" onclick="refresh()">Retry</button>';
-      }
-      content.innerHTML =
-        '<div class="section-head"><span>Connection</span></div>' +
-        '<div class="error">' + esc(s.error || s.message || 'Waiting for data...') + '</div>' +
-        action +
-        (s.loginError ? '<div class="muted login-error">' + esc(s.loginError) + '</div>' : '');
+      html += '<div class="section-head"><span>Connection</span></div>';
     }
+    if (s.error) {
+      html += '<div class="error">' + esc(s.error) + '</div>' + actionHtml(s) +
+        (s.loginError ? '<div class="muted login-error">' + esc(s.loginError) + '</div>' : '');
+    } else if (!primary) {
+      html += '<div class="error">' + esc(s.message || 'Waiting for data...') + '</div>';
+    }
+    document.getElementById('content').innerHTML = html;
     document.getElementById('details').style.display = s.hasDetails ? '' : 'none';
   }
 
@@ -574,7 +598,7 @@ _HTML = """<!doctype html>
   window.addEventListener('pywebviewready', loadUsage);
   document.addEventListener('DOMContentLoaded', () => {
     loadUsage();
-    setInterval(loadUsage, 2000);
+    setInterval(() => { if (!document.hidden) loadUsage(); }, 5000);
   });
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') hideCard();

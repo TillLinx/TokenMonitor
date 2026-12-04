@@ -2,9 +2,14 @@
 config.json
 key.txt
 
+# 运行产物
+tokenmonitor.log
+tokenmonitor.log.*
+
 # Python 缓存
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # PyInstaller 构建产物
 build/

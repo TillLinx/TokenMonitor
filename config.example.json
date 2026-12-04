@@ -3,25 +3,8 @@
   "request_timeout_seconds": 10,
   "providers": [
     {
-      "name": "Popcorn",
-      "type": "generic",
-      "url": "https://api-us.popcorn.wiki/v1/usage",
-      "method": "GET",
-      "api_key": "YOUR_TOKEN",
-      "value_path": "remaining",
-      "format": "currency",
-      "currency": "USD",
-      "offset": 0,
-      "today_cost_path": "usage.today.cost",
-      "today_cost_rate": 0.125,
-      "alert_below": 1.0,
-      "informational": false,
-      "monthly_budget": 30
-    },
-    {
       "name": "Bailian Token Plan",
-      "type": "bailian_token_plan",
-      "disabled": true
+      "type": "bailian_token_plan"
     }
   ]
 }

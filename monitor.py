@@ -1,15 +1,19 @@
-"""Token Monitor - Windows tray widget for coding-plan usage and API balance.
+"""Token Monitor - Windows tray widget for the Bailian Token Plan quota.
 
-Reads ``config.json`` next to this script, polls each provider on an interval,
-and renders a dynamic native-style tray icon plus a live context menu showing
-every provider's current status. Hover the tray icon for a
-multiline tooltip with all values.
+Reads ``config.json`` next to this script (under %APPDATA%\\TokenMonitor when
+frozen), polls the plan on an interval, and renders a native-style tray icon.
+Left click opens the usage card, which is created on first use so startup does
+not wait for WebView2.
 
-Dependencies: pystray, Pillow, requests. No GUI framework required.
+Dependencies: pystray, Pillow, requests, pywebview.
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
 import json
+import logging
+import logging.handlers
 import os
 import shutil
 import subprocess
@@ -20,14 +24,25 @@ from pathlib import Path
 from typing import Any
 
 import pystray
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from pystray import MenuItem as Item
 
-from providers import Snapshot, fetch, safe_err
+from providers import (
+    ALERT_PCT,
+    BAILIAN_TYPES,
+    WARN_PCT,
+    Snapshot,
+    fetch,
+    safe_err,
+)
 from ui import UsageWindow
 
+log = logging.getLogger("tokenmonitor")
 
 APP_DIR = Path(__file__).parent.resolve()
+# A browser login that never completes should not hold a thread for 16 minutes.
+LOGIN_TIMEOUT_S = 300.0
+
 
 def _config_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -49,14 +64,41 @@ def _example_source() -> Path | None:
 CONFIG_PATH = _config_dir() / "config.json"
 EXAMPLE_PATH = _example_source()
 
-STATUS_COLORS = {
-    "ok": "#10b981",
-    "warn": "#f59e0b",
-    "alert": "#ef4444",
-    "unknown": "#6b7280",
-}
 
-_BAILIAN_TYPES = {"bailian", "bailian_token_plan"}
+def _setup_logging() -> None:
+    """Log to a small rotating file next to the config. Without it a failed
+    fetch or a dead card leaves no trace anywhere."""
+    if log.handlers:
+        return
+    log.setLevel(logging.INFO)
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            _config_dir() / "tokenmonitor.log",
+            maxBytes=1_000_000,
+            backupCount=1,
+            encoding="utf-8",
+        )
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    log.addHandler(handler)
+
+
+_MUTEX_HANDLE: Any = None
+
+
+def _acquire_single_instance() -> bool:
+    """False when another instance already runs, so the exe cannot stack up
+    tray icons."""
+    global _MUTEX_HANDLE
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+    handle = k32.CreateMutexW(None, False, "TokenMonitor.SingleInstance")
+    if not handle:
+        return True
+    _MUTEX_HANDLE = handle
+    return k32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
 
 def _bailian_login_args(cfg: dict[str, Any]) -> list[str]:
@@ -67,9 +109,9 @@ def _bailian_login_args(cfg: dict[str, Any]) -> list[str]:
     return args
 
 
-def _run_bl(args: list[str], timeout: float = 960.0) -> subprocess.CompletedProcess:
-    """Run the Bailian CLI hidden and capture its output. The Windows npm
-    shim is a .cmd; CreateProcess needs cmd.exe to launch it."""
+def _bl_command(args: list[str]) -> list[str]:
+    """Resolve the Bailian CLI. The Windows npm shim is a .cmd, which
+    CreateProcess cannot launch without cmd.exe."""
     bl = shutil.which("bl.cmd") if os.name == "nt" else None
     if not bl and os.name == "nt":
         npm_shim = Path(os.environ.get("APPDATA", "")) / "npm" / "bl.cmd"
@@ -81,15 +123,7 @@ def _run_bl(args: list[str], timeout: float = 960.0) -> subprocess.CompletedProc
     cmd = [bl, *args]
     if os.name == "nt" and bl.lower().endswith((".cmd", ".bat")):
         cmd = ["cmd", "/c", *cmd]
-    return subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-CURRENCY_SYMBOLS = {"USD": "$", "CNY": "\u00a5", "EUR": "\u20ac", "GBP": "\u00a3", "JPY": "\u00a5"}
+    return cmd
 
 
 # ---------- config ----------
@@ -103,46 +137,21 @@ def load_config() -> dict[str, Any]:
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
-# ---------- formatting ----------
+# ---------- status ----------
 
 def _status_of(snap: Snapshot) -> str:
-    """Classify a snapshot as one of: 'ok' | 'warn' | 'alert' | 'unknown'.
+    """Classify a snapshot as 'ok' | 'warn' | 'alert' | 'unknown'.
 
-    Single source of truth for status thresholds, shared by the tray icon,
-    tooltip dot, and worst-status picker so the three stay in sync.
+    Single source of truth for the status thresholds, shared by the tray
+    icon and the card.
     """
-    if not snap.ok:
+    if not snap.ok or snap.primary is None:
         return "unknown"
-    if snap.unit == "percent" and snap.primary is not None and snap.primary >= 85:
+    if snap.primary >= ALERT_PCT:
         return "alert"
-    if snap.unit == "percent" and snap.primary is not None and snap.primary >= 60:
+    if snap.primary >= WARN_PCT:
         return "warn"
-    if snap.unit in CURRENCY_SYMBOLS and snap.primary is not None:
-        if snap.budget is not None and snap.budget > 0:
-            # Monthly-budget mode: color tracks 'how much of the budget
-            # is gone', using the same percent thresholds as the
-            # percent unit so percent and currency icons stay in sync.
-            used_pct = (snap.budget - snap.primary) / snap.budget * 100.0
-            if used_pct >= 85:
-                return "alert"
-            if used_pct >= 60:
-                return "warn"
-        else:
-            threshold = snap.alert_below if snap.alert_below is not None else 1.0
-            if snap.primary <= threshold:
-                return "alert"
     return "ok"
-
-
-_STATUS_RANK = {"alert": 2, "warn": 1, "ok": 0, "unknown": -1}
-
-
-def status_color(snap: Snapshot) -> str:
-    return STATUS_COLORS[_status_of(snap)]
-
-
-def status_rank(snap: Snapshot) -> int:
-    return _STATUS_RANK[_status_of(snap)]
 
 
 def _clamp01(value: float) -> float:
@@ -153,108 +162,13 @@ def _usage_fraction(snap: Snapshot) -> float | None:
     """Return the 0..1 used fraction that the tiny tray gauge should show."""
     if not snap.ok or snap.primary is None:
         return None
-    if snap.unit == "percent":
-        return _clamp01(snap.primary / 100.0)
-    if snap.unit in CURRENCY_SYMBOLS and snap.budget is not None and snap.budget > 0:
-        return _clamp01((snap.budget - snap.primary) / snap.budget)
-    return None
-
-
-
-
-def _try_font(size: int) -> ImageFont.ImageFont:
-    for path in (
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-    ):
-        if Path(path).exists():
-            try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return _clamp01(snap.primary / 100.0)
 
 
 # ---------- tray icon ----------
 
-def _format_icon_label(snap: Snapshot) -> str:
-    """Pick a short label that fits a 64x64 icon.
-
-    Currency is rounded to the integer (e.g. 5.38 -> "5") because two
-    decimals crowd the 64x64 glyph and become unreadable on high-DPI
-    taskbars. The full precision still lives in the tooltip / menu.
-    Values >= 1k are compacted to "1.5k" to keep the label inside the
-    pie. No unit suffix is added: the tray icon shows the number only,
-    the tooltip/menu carry the $, %, and other unit context.
-    """
-    if snap.primary is None:
-        return "-"
-    if snap.unit == "percent":
-        return f"{max(0.0, min(100.0, snap.primary)):.0f}"
-    v = snap.primary
-    if abs(v) >= 1_000_000:
-        return f"{v / 1_000_000:.1f}M"
-    if abs(v) >= 1_000:
-        return f"{v / 1_000:.1f}k"
-    if snap.unit in CURRENCY_SYMBOLS:
-        return f"{int(round(v))}"
-    return f"{v:g}"
-
-
-# 4x6 pixel font used by the tray icon. "1" = on pixel, "0"/"." = off.
-# Hand-tuned for chunky 16x16 pixel art; digits 0-9 plus "k", "M", ".".
-PIXEL_FONT_4X6 = {
-    "0": ["0110", "1001", "1001", "1001", "1001", "0110"],
-    "1": ["0010", "0110", "0010", "0010", "0010", "0111"],
-    "2": ["0110", "1001", "0001", "0010", "0100", "1111"],
-    "3": ["0110", "1001", "0010", "0001", "1001", "0110"],
-    "4": ["0010", "0110", "1010", "1111", "0010", "0010"],
-    "5": ["1111", "1000", "1110", "0001", "1001", "0110"],
-    "6": ["0010", "0100", "1110", "1001", "1001", "0110"],
-    "7": ["1111", "0001", "0010", "0100", "0100", "0100"],
-    "8": ["0110", "1001", "0110", "1001", "1001", "0110"],
-    "9": ["0110", "1001", "1001", "0111", "0010", "0100"],
-    "k": ["1001", "1010", "1100", "1010", "1001", "1001"],
-    "M": ["1001", "1111", "1001", "1001", "1001", "1001"],
-    ".": ["0000", "0000", "0000", "0000", "0000", "0010"],
-    # S-shape with a small vertical bar through col 2: reads as $ in context.
-    "$": [".11.", "1..1", ".11.", "..1.", "1..1", ".11."],
-    # Diagonal slash with two small dots at the corners.
-    "%": ["11.1", "..11", ".1..", "11..", "1.11"],
-}
-
-# 3x5 fallback for long labels (e.g. "1.5k") that would overflow at 4x6.
-PIXEL_FONT_3X5 = {
-    "0": ["111", "101", "101", "101", "111"],
-    "1": ["010", "110", "010", "010", "111"],
-    "2": ["111", "001", "111", "100", "111"],
-    "3": ["111", "001", "111", "001", "111"],
-    "4": ["101", "101", "111", "001", "001"],
-    "5": ["111", "100", "111", "001", "111"],
-    "6": ["010", "100", "111", "101", "111"],
-    "7": ["111", "001", "010", "010", "010"],
-    "8": ["111", "101", "111", "101", "111"],
-    "9": ["111", "101", "111", "001", "010"],
-    "k": ["101", "110", "100", "110", "101"],
-    "M": ["101", "111", "101", "101", "101"],
-    ".": ["000", "000", "000", "000", "010"],
-    # Vertical bar with two horizontal stubs: reads as $ in context.
-    "$": [".1.", "111", ".1.", "111", ".1."],
-    # Diagonal slash with two corner dots.
-    "%": ["11.", "..1", ".1.", "1..", ".11"],
-}
-
-# Default fallback for chars not in the pixel font. The "?" glyph
-# warns the user that the label contains something we cannot draw.
-PIXEL_FONT_MISS = {
-    4: ["1111", "0001", "0010", "0000", "0010", "0000"],
-    3: ["111", "001", "010", "000", "010", "000"],
-}
-
 def render_tray_icon(snapshots: list[tuple[str, Snapshot]]) -> Image.Image:
-    """Render the worst-status provider as a native Windows tray glyph.
+    """Render the worst provider as a native Windows tray glyph.
 
     The source art is drawn on a 16x16 transparent grid and nearest-scaled
     to 64x64. That keeps strokes aligned to tray pixels after Windows scales
@@ -266,9 +180,8 @@ def render_tray_icon(snapshots: list[tuple[str, Snapshot]]) -> Image.Image:
     WARN = (245, 158, 11, 255)
     ALERT = (239, 68, 68, 255)
 
-    valid = [s for _, s in snapshots
-             if s.ok and s.primary is not None and not s.informational]
-    worst = max(valid, key=status_rank) if valid else None
+    valid = [s for _, s in snapshots if s.ok and s.primary is not None]
+    worst = max(valid, key=lambda s: s.primary) if valid else None
     state = _status_of(worst) if worst is not None else "unknown"
     fraction = _usage_fraction(worst) if worst is not None else None
 
@@ -312,13 +225,10 @@ def render_tray_icon(snapshots: list[tuple[str, Snapshot]]) -> Image.Image:
     return base.resize((64, 64), Image.Resampling.NEAREST)
 
 
-
 # ---------- menu ----------
 
 def _short(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "\u2026"
-
-
 
 
 # ---------- application ----------
@@ -334,13 +244,18 @@ class App:
         self.icon: pystray.Icon | None = None
         self.usage_window: UsageWindow | None = None
         self._refresh_lock = threading.Lock()
+        self._refreshing = False
+        self._refresh_pending = False
         self._last_reload_error: str | None = None
-        self._last_refresh_at: float | None = None  # wall-clock seconds of last refresh
         # Per-provider failure-throttling state, keyed by display name.
         # Each entry: {"fail_count": int, "paused_remaining": int, "last_error": str}
         self._fail_state: dict[str, dict[str, Any]] = {}
+        # Last successful reading per provider, shown while a fetch fails.
+        self._last_good: dict[str, Snapshot] = {}
         self._bailian_login_running = False
         self._bailian_login_error: str | None = None
+        self._login_proc: subprocess.Popen[str] | None = None
+        self._login_cancelled = False
         self.reload_config()
 
     def _apply_config(self, cfg: dict[str, Any]) -> None:
@@ -353,55 +268,86 @@ class App:
 
     def reload_config(self) -> None:
         """Re-read config.json from disk. On parse error, keep the previous
-        in-memory config and surface the error in the menu/tooltip."""
+        in-memory config and surface the error in the card."""
         try:
             cfg = load_config()
         except Exception as exc:
             self._last_reload_error = f"reload failed: {exc}"
-            print(self._last_reload_error, file=sys.stderr)
+            log.warning("config reload failed: %s", exc)
             self._update_tray()
             self._notify_ui()
             return
         self._last_reload_error = None
         self._apply_config(cfg)
-        # Per-provider state from the previous config is no longer valid
-        # if providers were added/removed/reordered. Reset snapshots and
-        # the failure-throttle state so the next refresh starts clean.
+        # State derived from the previous provider set is no longer valid if
+        # providers were added, removed or reordered. Reset it so the next
+        # refresh starts clean.
         self.snapshots = []
         self._fail_state = {}
+        self._last_good = {}
         self._update_tray()
         self._notify_ui()
         self.refresh_async()
+
+    def is_stopping(self) -> bool:
+        return self._stop.is_set()
 
     # ----- Bailian login -----
     def _bailian_cfg(self) -> dict[str, Any] | None:
         for cfg in getattr(self, "provider_cfgs", []):
             if cfg.get("disabled"):
                 continue
-            if str(cfg.get("type") or "").lower() in _BAILIAN_TYPES:
+            if str(cfg.get("type") or "").lower() in BAILIAN_TYPES:
                 return cfg
         return None
 
     def start_bailian_login(self) -> None:
-        if getattr(self, "_bailian_login_running", False):
+        if self._bailian_login_running:
             return
         cfg = self._bailian_cfg()
         if cfg is None:
             return
         self._bailian_login_running = True
         self._bailian_login_error = None
+        self._login_cancelled = False
         self._update_tray()
         self._notify_ui()
         threading.Thread(
             target=self._bailian_login_worker, args=(cfg,), daemon=True,
         ).start()
 
+    def cancel_bailian_login(self) -> None:
+        proc = self._login_proc
+        if proc is None:
+            return
+        self._login_cancelled = True
+        try:
+            proc.terminate()
+        except Exception:
+            log.warning("cancelling login failed", exc_info=True)
+
     def _bailian_login_worker(self, cfg: dict[str, Any]) -> None:
         try:
-            proc = _run_bl(_bailian_login_args(cfg))
+            proc = subprocess.Popen(
+                _bl_command(_bailian_login_args(cfg)),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._login_proc = proc
+            try:
+                stdout, stderr = proc.communicate(timeout=LOGIN_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise RuntimeError(f"login timed out after {int(LOGIN_TIMEOUT_S)}s")
+            if self._login_cancelled:
+                raise RuntimeError("login cancelled")
             if proc.returncode != 0:
                 lines = []
-                for line in (proc.stdout or "").splitlines() + (proc.stderr or "").splitlines():
+                for line in (stdout or "").splitlines() + (stderr or "").splitlines():
                     line = line.strip()
                     if not line or "UNDICI-EHPA" in line or "trace-warnings" in line:
                         continue
@@ -411,14 +357,19 @@ class App:
                     errors[-1] if errors else (lines[-1] if lines else "login failed"),
                 )
         except Exception as exc:
-            self._bailian_login_error = safe_err(exc)
-            self._bailian_login_running = False
-            self._update_tray()
-            self._notify_ui()
+            self._finish_login(safe_err(exc))
             return
-        self._bailian_login_running = False
-        self._bailian_login_error = None
+        self._finish_login(None)
         self.reload_config()
+
+    def _finish_login(self, error: str | None) -> None:
+        self._login_proc = None
+        self._bailian_login_running = False
+        self._bailian_login_error = error
+        if error:
+            log.warning("bailian login failed: %s", error)
+        self._update_tray()
+        self._notify_ui()
 
     # ----- refresh -----
     def refresh(self):
@@ -433,17 +384,10 @@ class App:
                     {"fail_count": 0, "paused_remaining": 0, "last_error": "fetch failed"},
                 )
                 if state["paused_remaining"] > 0:
-                    # Throttled: skip fetch, decrement, surface a paused
-                    # placeholder that still carries the last error.
+                    # Throttled: skip the fetch and decrement. The card keeps
+                    # showing the last known numbers next to the error.
                     state["paused_remaining"] -= 1
-                    snap = Snapshot(
-                        ok=False,
-                        error=state["last_error"],
-                        paused=True,
-                        paused_remaining=state["paused_remaining"],
-                        paused_total=k,
-                        fail_count=state["fail_count"],
-                    )
+                    snap = self._stale(name, state["last_error"])
                 else:
                     try:
                         snap = fetch(cfg, timeout=self.timeout)
@@ -458,28 +402,52 @@ class App:
                         state["fail_count"] = 0
                         state["paused_remaining"] = 0
                         state["last_error"] = "fetch failed"
+                        self._last_good[name] = snap
                     else:
                         state["fail_count"] += 1
                         state["paused_remaining"] = k
                         state["last_error"] = snap.error or "fetch failed"
-                        snap = Snapshot(
-                            ok=False,
-                            error=state["last_error"],
-                            paused=True,
-                            paused_remaining=state["paused_remaining"],
-                            paused_total=k,
-                            fail_count=state["fail_count"],
-                        )
+                        log.warning("fetch failed for %s: %s", name, state["last_error"])
+                        snap = self._stale(name, state["last_error"])
                 new_fail_state[name] = state
                 results.append((name, snap))
             self._fail_state = new_fail_state
             self.snapshots = results
-            self._last_refresh_at = time.time()
             self._update_tray()
             self._notify_ui()
 
+    def _stale(self, name: str, error: str) -> Snapshot:
+        """A failed fetch keeps the last known numbers so the card can show
+        them next to the error instead of going blank."""
+        last = self._last_good.get(name)
+        if last is None:
+            return Snapshot(ok=False, error=error)
+        return Snapshot(
+            primary=last.primary,
+            windows=last.windows,
+            ok=False,
+            stale=True,
+            error=error,
+        )
+
     def refresh_async(self):
-        threading.Thread(target=self.refresh, daemon=True).start()
+        """Refresh in the background. Repeated clicks collapse into at most
+        one extra pass instead of queueing a fetch each."""
+        if self._refreshing:
+            self._refresh_pending = True
+            return
+        self._refreshing = True
+        threading.Thread(target=self._refresh_guarded, daemon=True).start()
+
+    def _refresh_guarded(self) -> None:
+        try:
+            while True:
+                self._refresh_pending = False
+                self.refresh()
+                if not self._refresh_pending:
+                    return
+        finally:
+            self._refreshing = False
 
     def _notify_ui(self):
         ui = getattr(self, "usage_window", None)
@@ -497,33 +465,15 @@ class App:
         try:
             self.icon.icon = render_tray_icon(self.snapshots)
         except Exception:
-            pass
+            log.warning("tray icon render failed", exc_info=True)
         try:
             self.icon.title = "Token Monitor"
         except Exception:
-            pass
+            log.warning("tray title failed", exc_info=True)
         try:
             self.icon.menu = self._build_menu()
         except Exception:
-            pass
-
-    def _format_age(self) -> str:
-        """Render the time since the last refresh for the usage card.
-        Returns 'never' before the first refresh. `_last_refresh_at` is a
-        wall-clock timestamp (seconds since the epoch)."""
-        ts = getattr(self, "_last_refresh_at", None)
-        if ts is None:
-            return "never"
-        secs = time.time() - ts
-        if secs < 0:
-            return "never"
-        if secs < 60:
-            return f"{int(secs)}s ago"
-        if secs < 3600:
-            return f"{int(secs // 60)}m ago"
-        if secs < 86400:
-            return f"{int(secs // 3600)}h ago"
-        return f"{int(secs // 86400)}d ago"
+            log.warning("tray menu build failed", exc_info=True)
 
     def _build_menu(self) -> pystray.Menu:
         items: list[Any] = [
@@ -533,15 +483,16 @@ class App:
             Item("Reload config", lambda icon, item: self.reload_config()),
         ]
         if self._bailian_cfg() is not None:
-            running = getattr(self, "_bailian_login_running", False)
-            error = getattr(self, "_bailian_login_error", None)
-            if running:
+            if self._bailian_login_running:
                 items.append(Item(
                     "Bailian login: waiting for browser...", None, enabled=False,
                 ))
-            elif error:
                 items.append(Item(
-                    _short(f"Bailian login failed: {error}", 60),
+                    "Cancel login", lambda icon, item: self.cancel_bailian_login(),
+                ))
+            elif self._bailian_login_error:
+                items.append(Item(
+                    _short(f"Bailian login failed: {self._bailian_login_error}", 60),
                     lambda icon, item: self.start_bailian_login(),
                 ))
             else:
@@ -568,7 +519,7 @@ class App:
                 run_detached()
                 return
             except Exception:
-                pass
+                log.warning("run_detached failed, falling back to a thread", exc_info=True)
         threading.Thread(target=self.icon.run, daemon=True).start()
 
     def _shutdown(self):
@@ -579,12 +530,6 @@ class App:
             pass
 
     # ----- main loop -----
-    def _on_gui_ready(self):
-        self._start_tray()
-        threading.Thread(target=self._refresh_loop, daemon=True).start()
-        if os.environ.get("TOKENMONITOR_SHOW_CARD") == "1":
-            threading.Timer(1.5, self.show_usage).start()
-
     def _refresh_loop(self):
         next_refresh = time.monotonic() + self.interval
         while not self._stop.wait(max(1.0, next_refresh - time.monotonic())):
@@ -593,26 +538,20 @@ class App:
 
     def run(self):
         self.usage_window = UsageWindow(self)
+        # The tray comes first so the icon shows up without waiting for the
+        # card's WebView2 window.
+        self._start_tray()
+        threading.Thread(target=self._refresh_loop, daemon=True).start()
+        if os.environ.get("TOKENMONITOR_SHOW_CARD") == "1":
+            threading.Timer(1.5, self.show_usage).start()
         try:
-            self.usage_window.start(self._on_gui_ready)
+            self.usage_window.start()
         except KeyboardInterrupt:
             pass
-        except Exception as exc:
-            message = f"usage window failed: {exc}"
-            print(message, file=sys.stderr)
-            try:
-                (_config_dir() / "ui-error.log").write_text(
-                    message + "\n", encoding="utf-8",
-                )
-            except Exception:
-                pass
-            if self.icon is None:
-                self._start_tray()
-                self.refresh()
-                try:
-                    self._refresh_loop()
-                except KeyboardInterrupt:
-                    pass
+        except Exception:
+            # Keep the tray, the refresh loop and the toasts alive without a card.
+            log.exception("usage card unavailable")
+            self._stop.wait()
         finally:
             self._stop.set()
             self._shutdown()
@@ -635,9 +574,14 @@ class App:
 
 
 def main():
+    _setup_logging()
+    if not _acquire_single_instance():
+        log.info("another instance is already running")
+        return
     try:
         load_config()
     except Exception as exc:
+        log.error("config error: %s", exc)
         print(f"config error: {exc}", file=sys.stderr)
         sys.exit(2)
     app = App()
@@ -646,6 +590,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-

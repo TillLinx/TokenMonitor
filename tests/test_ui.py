@@ -157,6 +157,22 @@ def test_render_card_bar_follows_the_used_percentage():
     assert _count_color(warm, ui._AMBER, 155) > 100
 
 
+def test_bar_has_no_internal_seams():
+    # Pillow's rounded_rectangle drops a 1px column at some small widths;
+    # every filled segment must be solid red, with the dark gap only between
+    # segments (a red-half-red-red pattern means an internal seam).
+    img = ui.render_card(_state(pct=93.88)).image
+    px = img.load()
+    y = 155
+    def red(p):
+        return p[0] > 150 and p[1] < 120 and p[2] < 120
+    def dark(p):
+        return max(p) < 90
+    for x in range(21, 343):
+        if red(px[x - 1, y]) and red(px[x + 1, y]) and not red(px[x, y]) and not dark(px[x, y]):
+            raise AssertionError(f"internal seam at x={x}: {px[x, y]}")
+
+
 def test_error_state_offers_login_and_reports_the_action_rect():
     res = ui.render_card(_state(
         ok=False, windows=[], error="console session expired; run: bl auth login --console",

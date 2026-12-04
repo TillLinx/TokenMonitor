@@ -19,7 +19,7 @@ python monitor.py
 
 - **左键单击托盘图标**：打开用量卡片。卡片显示当月已用百分比、剩余百分比、
   分段进度条、重置时间，以及其他配额窗口。
-- **关闭卡片**：右上角 ×、Esc、再点托盘图标，或点击屏幕其他位置。
+- **关闭卡片**：Esc、再点托盘图标，或点击屏幕其他位置。
 - **卡片底部**：左侧刷新按钮，右侧 View details，打开百炼 Token Plan 订阅页。
 - **右键菜单**：Show usage、Refresh now、Reload config、Bailian login (browser)
   （登录进行中时变成 Cancel login）、Open config folder、Quit。

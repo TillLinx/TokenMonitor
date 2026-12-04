@@ -226,22 +226,29 @@ def _draw_details(layer: ImageDraw.ImageDraw, hover: bool) -> None:
     _rr(layer, (0, 0, 274, 40), radius=10, fill=_MINT_HOVER if hover else _MINT)
 
 
-def _draw_close(layer: ImageDraw.ImageDraw, hover: bool) -> None:
-    color = _WHITE if hover else _MUTED
-    _line(layer, [(5, 4), (14, 11)], color, 1)
-    _line(layer, [(14, 4), (5, 11)], color, 1)
-
-
 def _draw_bar(draw: ImageDraw.ImageDraw, y: float, pct: float,
               thresholds: dict[str, Any]) -> None:
     filled = max(0, min(_SEGMENTS, int(round(pct / 100.0 * _SEGMENTS))))
     color = _state_color(pct, thresholds)
-    seg_w = (_CONTENT_W - (_SEGMENTS - 1) * _SEG_GAP) / _SEGMENTS
-    x = 0.0
+    # Integer boxes on the 2x layer. Fractional segment widths made Pillow
+    # leave 1px seams inside segments and merge others; the widths are
+    # distributed (5/6px at 1x) so every gap is exactly 3px.
+    total = _CONTENT_W * _S
+    gap = _SEG_GAP * _S
+    usable = total - (_SEGMENTS - 1) * gap
+    y0 = y * _S
+    y1 = (y + 12) * _S - 1
+    edge = 0
     for i in range(_SEGMENTS):
-        _rr(draw, (x, y, x + seg_w, y + 12), radius=2,
-            fill=color if i < filled else _TRACK)
-        x += seg_w + _SEG_GAP
+        nxt = (i + 1) * usable // _SEGMENTS
+        width = nxt - edge
+        x0 = i * gap + edge
+        x1 = x0 + width - 1
+        # Plain rectangles: Pillow's rounded_rectangle drops a 1px column
+        # for small segment widths (e.g. 11px at radius 4), which showed
+        # through as a dark line inside each segment.
+        draw.rectangle((x0, y0, x1, y1), fill=color if i < filled else _TRACK)
+        edge = nxt
 
 
 def _blend(bg: tuple[int, int, int], color: tuple[int, int, int],
@@ -402,7 +409,6 @@ def render_card(state: dict[str, Any], hover: str | None = None,
     pct = float(primary.get("pct") or 0.0) if primary else 0.0
     dot_color = _state_color(pct, state.get("thresholds") or {}) if state.get("ok") else _RED
     _paste(img, 9, 38, 30, 30, lambda pd: _draw_dot(pd, 14.5, 15.0, dot_color))
-    _paste(img, 326, 22, 20, 16, lambda pd: _draw_close(pd, hover == "close"))
     _paste(img, 20, _FOOTER_TOP, 40, 40,
            lambda pd: _draw_refresh(pd, hover == "refresh"))
 
@@ -765,8 +771,6 @@ class UsageWindow:
             _user32.InvalidateRect(self._hwnd, None, True)
 
     def _hover_at(self, x: int, y: int) -> str | None:
-        if 322 <= x <= 348 and 12 <= y <= 42:
-            return "close"
         if 16 <= x <= 64 and 203 <= y <= 251:
             return "refresh"
         if self._has_details and _DETAILS_LEFT <= x <= _DETAILS_RIGHT and 207 <= y <= 247:
@@ -910,9 +914,7 @@ class UsageWindow:
                 return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
             if msg == _WM_LBUTTONUP:
                 hover = self._hover_at(_lo(lparam), _hi(lparam))
-                if hover == "close":
-                    self.hide()
-                elif hover == "refresh":
+                if hover == "refresh":
                     self.refresh()
                 elif hover == "details":
                     self.open_details()

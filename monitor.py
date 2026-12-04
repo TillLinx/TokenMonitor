@@ -2,10 +2,10 @@
 
 Reads ``config.json`` next to this script (under %APPDATA%\\TokenMonitor when
 frozen), polls the plan on an interval, and renders a native-style tray icon.
-Left click opens the usage card, which is created on first use so startup does
-not wait for WebView2.
+Left click toggles the usage card, a borderless window drawn with Pillow. No
+browser engine is involved, so opening the card is immediate.
 
-Dependencies: pystray, Pillow, requests, pywebview.
+Dependencies: pystray, Pillow, requests.
 """
 from __future__ import annotations
 
@@ -538,8 +538,8 @@ class App:
 
     def run(self):
         self.usage_window = UsageWindow(self)
-        # The tray comes first so the icon shows up without waiting for the
-        # card's WebView2 window.
+        # The tray comes first so the icon shows up before the card window
+        # is created; the card itself is a cheap native surface.
         self._start_tray()
         threading.Thread(target=self._refresh_loop, daemon=True).start()
         if os.environ.get("TOKENMONITOR_SHOW_CARD") == "1":

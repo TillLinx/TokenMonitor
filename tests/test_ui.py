@@ -1,4 +1,3 @@
-import threading
 import time
 
 import ui
@@ -13,6 +12,9 @@ class _StubApp:
         self._bailian_login_error = None
         self.provider_cfgs = [{"name": "Bailian Token Plan", "type": "bailian_token_plan"}]
 
+    def is_stopping(self):
+        return False
+
     def _bailian_cfg(self):
         return self.provider_cfgs[0]
 
@@ -21,12 +23,44 @@ def _card(app):
     card = ui.UsageWindow.__new__(ui.UsageWindow)
     card.app = app
     card._visible = False
-    card._window = None
+    card._hwnd = 0
+    card._destroyed = False
+    card._pending_show = False
     return card
 
 
 def _window(pct, reset_ms=None):
     return {"label": "Monthly", "pct": pct, "reset_ms": reset_ms, "primary": True}
+
+
+def _state(ok=True, pct=34.56, windows=None, error=None, login_running=False,
+           details=True, stale=False, message=""):
+    if windows is None:
+        windows = [{
+            "label": "Monthly", "pct": pct, "primary": True,
+            "resetIn": "12d 3h", "resetAt": "2026-12-16 23:59",
+        }]
+    return {
+        "ok": ok, "stale": stale, "name": "Bailian Token Plan",
+        "error": error, "message": message, "windows": windows,
+        "thresholds": {"warn": 60.0, "alert": 85.0},
+        "loginRunning": login_running, "loginError": None, "hasDetails": details,
+    }
+
+
+def _pixels(img):
+    getter = getattr(img, "get_flattened_data", None)
+    return list(getter() if callable(getter) else img.getdata())
+
+
+def _count_color(img, color, y, x0=20, x1=344, tol=8):
+    px = img.load()
+    count = 0
+    for x in range(x0, x1):
+        r, g, b = px[x, y]
+        if abs(r - color[0]) <= tol and abs(g - color[1]) <= tol and abs(b - color[2]) <= tol:
+            count += 1
+    return count
 
 
 # ---------- formatting ----------
@@ -86,20 +120,86 @@ def test_state_reports_no_provider():
     assert state["windows"] == []
 
 
-# ---------- card behaviour ----------
+# ---------- lifecycle ----------
 
-def test_show_before_ready_defers_to_the_main_thread():
-    card = ui.UsageWindow.__new__(ui.UsageWindow)
-    card._ready = False
-    card._visible = False
-    card._window = None
-    card._want_show = threading.Event()
-
+def test_show_before_the_window_exists_defers_to_start():
+    card = _card(_StubApp([]))
     card.show()
+    assert card._visible is True
+    assert card._pending_show is True
 
-    assert card._want_show.is_set()
-    assert card._window is None
 
+def test_low_and_high_words_are_signed():
+    assert ui._lo(0xFFFF) == -1
+    assert ui._hi(0xFFFF0000) == -1
+    assert ui._lo(123) == 123
+
+
+# ---------- rendering ----------
+
+def test_render_card_has_the_expected_size_and_background():
+    res = ui.render_card(_state())
+    assert res.image.size == (ui.CARD_WIDTH, ui.CARD_HEIGHT)
+    assert res.image.getpixel((0, 0)) == (32, 32, 32)
+    assert res.image.getpixel((ui.CARD_WIDTH - 1, ui.CARD_HEIGHT - 1)) == (32, 32, 32)
+
+
+def test_render_card_bar_follows_the_used_percentage():
+    empty = ui.render_card(_state(pct=0.0)).image
+    half = ui.render_card(_state(pct=50.0)).image
+    near_full = ui.render_card(_state(pct=58.0)).image
+    teal = ui._INFO
+    counts = [_count_color(img, teal, 155) for img in (empty, half, near_full)]
+    assert counts[0] == 0
+    assert 0 < counts[1] < counts[2]
+    assert counts[2] > 95
+    warm = ui.render_card(_state(pct=70.0)).image
+    assert _count_color(warm, ui._AMBER, 155) > 100
+
+
+def test_error_state_offers_login_and_reports_the_action_rect():
+    res = ui.render_card(_state(
+        ok=False, windows=[], error="console session expired; run: bl auth login --console",
+    ))
+    assert res.action_kind == "login"
+    assert res.action_rect is not None
+    x0, y0, x1, y1 = res.action_rect
+    assert y0 == 128 and y1 == 166
+    assert _count_color(res.image, ui._MINT, (y0 + y1) // 2, x0, x1) > 250
+
+
+def test_login_in_progress_shows_no_action_button():
+    res = ui.render_card(_state(
+        ok=False, windows=[], error="console session expired", login_running=True,
+    ))
+    assert res.action_rect is None
+    # Only the footer details button may carry mint pixels.
+    assert _count_color(res.image, ui._MINT, 160) == 0
+
+
+def test_provider_without_details_hides_the_mint_button():
+    res = ui.render_card(_state(details=False))
+    assert _count_color(res.image, ui._MINT, 227) == 0
+
+
+def test_scroll_only_moves_the_content_area():
+    windows = [
+        {"label": "5-hour", "pct": 12.34, "primary": False, "resetIn": "3h", "resetAt": ""},
+        {"label": "Daily", "pct": 28.9, "primary": False, "resetIn": "8h", "resetAt": ""},
+        {"label": "Monthly", "pct": 34.56, "primary": True, "resetIn": "12d", "resetAt": ""},
+    ]
+    top = ui.render_card(_state(windows=windows))
+    down = ui.render_card(_state(windows=windows), scroll=60)
+    assert top.content_height > ui._CONTENT_H
+    footer_top = top.image.crop((0, ui._FOOTER_TOP, ui.CARD_WIDTH, ui.CARD_HEIGHT))
+    footer_down = down.image.crop((0, ui._FOOTER_TOP, ui.CARD_WIDTH, ui.CARD_HEIGHT))
+    assert list(_pixels(footer_top)) == list(_pixels(footer_down))
+    content_top = top.image.crop((ui._PAD_X, ui._CONTENT_TOP, ui._PAD_X + ui._CONTENT_W, ui._CONTENT_BOTTOM))
+    content_down = down.image.crop((ui._PAD_X, ui._CONTENT_TOP, ui._PAD_X + ui._CONTENT_W, ui._CONTENT_BOTTOM))
+    assert list(_pixels(content_top)) != list(_pixels(content_down))
+
+
+# ---------- details ----------
 
 def test_details_url_override(monkeypatch):
     opened = []

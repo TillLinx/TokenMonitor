@@ -1,29 +1,36 @@
-"""Frameless usage card for the tray widget.
+"""Frameless native usage card for the tray widget.
 
-The card is a WebView2 window drawn with HTML/CSS. It is created on the first
-tray click rather than at startup: WebView2 initialization costs seconds and
-tens of megabytes, and the tray icon must not wait for it. The page asks the
-small JS API for state and polls it while visible, so refreshes and a login in
-progress show up without extra cross-thread calls.
+The card is a borderless topmost window drawn with Pillow and blitted through
+GDI. It deliberately uses no browser engine: a WebView2 card costs seconds of
+first-open latency and hundreds of megabytes of resident memory, and none of
+that is released while the window stays hidden. A 364x261 bitmap card opens
+instantly and keeps the process near its tray-only footprint.
+
+The page-style state API is preserved (``state()``), so the tray code and tests
+do not care how the pixels are produced.
 """
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wt
 import logging
-import os
+import re
 import threading
 import time
 import webbrowser
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont, ImageWin
 
 from providers import ALERT_PCT, WARN_PCT
 
 log = logging.getLogger("tokenmonitor")
 
-CARD_WIDTH = 380
-CARD_HEIGHT = 300
+CARD_WIDTH = 364
+CARD_HEIGHT = 261
 # Measured by dragging the real window on the user's display: the window
 # left/top sits 363px left of the work-area right and 259px above its
 # bottom, so the visible card ends flush with the screen/taskbar edge.
@@ -33,28 +40,59 @@ DEFAULT_DETAILS_URL = (
     "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal?commonbuy=1"
 )
 
+# ----- card palette / metrics (ported from the former HTML card) -----
+_BG = (32, 32, 32)
+_TEXT = (245, 245, 245)
+_MUTED = (166, 166, 166)
+_PROVIDER = (170, 177, 189)
+_HEAD = (223, 228, 236)
+_LINE = (58, 58, 58)
+_TRACK = (58, 58, 58)
+_RESET = (200, 200, 200)
+_ERROR = (241, 163, 163)
+_MINT = (102, 227, 180)
+_MINT_HOVER = (123, 240, 194)
+_DARK = (11, 21, 18)
+_WHITE = (255, 255, 255)
+_AMBER = (245, 158, 11)
+_RED = (239, 68, 68)
+_INFO = (94, 234, 212)
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+_PAD_X = 20
+_CONTENT_TOP = 75
+_CONTENT_W = 324
+_CONTENT_H = 120
+_CONTENT_BOTTOM = _CONTENT_TOP + _CONTENT_H
+_FOOTER_TOP = 207
+_FOOTER_H = 40
+_DETAILS_LEFT = 70
+_DETAILS_RIGHT = CARD_WIDTH - _PAD_X
+_SEGMENTS = 40
+_SEG_GAP = 3
+
+# Shapes are drawn at 2x and downsampled, so rounded corners and 1px
+# strokes stay smooth at the exact 96-DPI card size.
+_S = 2
+
+_FONT_DIR = Path("C:/Windows/Fonts")
+_FONTS: dict[tuple[str, int | float], ImageFont.FreeTypeFont] = {}
 
 
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
+def _font(weight: str, size: int | float) -> ImageFont.FreeTypeFont:
+    key = (weight, size)
+    cached = _FONTS.get(key)
+    if cached is not None:
+        return cached
+    name = "seguisb.ttf" if weight == "semibold" else "segoeui.ttf"
+    try:
+        font = ImageFont.truetype(str(_FONT_DIR / name), size)
+    except OSError:
+        font = ImageFont.load_default()
+    _FONTS[key] = font
+    return font
 
 
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", ctypes.c_ulong),
-        ("rcMonitor", _RECT),
-        ("rcWork", _RECT),
-        ("dwFlags", ctypes.c_ulong),
-    ]
-
+# ---------- formatting ----------
 
 def _span(seconds: float) -> str:
     if seconds <= 0:
@@ -95,123 +133,548 @@ def _pick_snapshot(app: Any) -> tuple[str | None, Any]:
     return visible[0] if visible else (None, None)
 
 
-def _storage_path() -> str:
-    """Persistent WebView2 profile folder.
+# ---------- drawing helpers ----------
 
-    pywebview's default private mode hands WebView2 a temp folder that is
-    deleted right after it is created, which makes initialization take about
-    9s instead of 2s and can abort it outright.
-    """
-    base = Path(os.environ.get("APPDATA") or Path.home()) / "TokenMonitor"
-    base.mkdir(parents=True, exist_ok=True)
-    return str(base / "webview")
+def _box(x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, float, float]:
+    """CSS-style box (right/bottom edge is covered) on the 2x layer."""
+    return (x0 * _S, y0 * _S, x1 * _S, y1 * _S)
 
 
-class _JsApi:
-    """Public surface exposed to the page as ``window.pywebview.api``."""
+def _rr(draw: ImageDraw.ImageDraw, box: tuple[float, float, float, float],
+        radius: float, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    draw.rounded_rectangle(
+        _box(*box), radius=radius * _S, fill=fill, outline=outline,
+        width=max(1, int(round(width * _S))),
+    )
 
-    def __init__(self, window: "UsageWindow"):
-        self._window = window
 
-    def state(self) -> dict[str, Any]:
-        return self._window.state()
+def _ellipse(draw: ImageDraw.ImageDraw, box: tuple[float, float, float, float],
+             fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    draw.ellipse(
+        _box(*box), fill=fill, outline=outline,
+        width=max(1, int(round(width * _S))),
+    )
 
-    def refresh(self) -> None:
-        self._window.refresh()
 
-    def login(self) -> None:
-        self._window.login()
+def _line(draw: ImageDraw.ImageDraw, points: list[tuple[float, float]],
+          fill: Any, width: float = 1) -> None:
+    draw.line([(x * _S, y * _S) for x, y in points], fill=fill,
+              width=max(1, int(round(width * _S))), joint="curve")
 
-    def details(self) -> None:
-        self._window.open_details()
 
-    def hide(self) -> None:
-        self._window.hide()
+def _state_color(pct: float, thresholds: dict[str, Any]) -> tuple[int, int, int]:
+    try:
+        alert = float(thresholds.get("alert", ALERT_PCT))
+        warn = float(thresholds.get("warn", WARN_PCT))
+    except (TypeError, ValueError):
+        alert, warn = ALERT_PCT, WARN_PCT
+    if pct >= alert:
+        return _RED
+    if pct >= warn:
+        return _AMBER
+    return _INFO
+
+
+def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
+    """Word-wrap, splitting tokens that are wider than the line."""
+    lines: list[str] = []
+    current = ""
+    for word in str(text).split():
+        trial = f"{current} {word}".strip()
+        if font.getlength(trial) <= width:
+            current = trial
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        while font.getlength(word) > width:
+            cut = len(word)
+            while cut > 1 and font.getlength(word[:cut]) > width:
+                cut -= 1
+            lines.append(word[:cut])
+            word = word[cut:]
+        current = word
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _paste(img: Image.Image, x: int, y: int, w: int, h: int,
+           draw_fn: Any, bg: tuple[int, int, int] = _BG) -> None:
+    """Draw a small shape layer at 2x and paste it back 1:1."""
+    patch = Image.new("RGB", (w * _S, h * _S), bg)
+    draw_fn(ImageDraw.Draw(patch))
+    img.paste(patch.resize((w, h), Image.Resampling.BOX), (x, y))
+
+
+def _draw_refresh(layer: ImageDraw.ImageDraw, hover: bool) -> None:
+    """Circular refresh button, local 40x40 coordinates."""
+    _ellipse(layer, (0, 0, 40, 40),
+             fill=(44, 44, 44) if hover else None, outline=_LINE, width=1)
+    color = _WHITE if hover else (201, 208, 218)
+    cx = cy = 20.0
+    r = 6.375
+    layer.arc(
+        ((cx - r) * _S, (cy - r) * _S, (cx + r) * _S, (cy + r) * _S),
+        start=0, end=315, fill=color, width=max(1, int(round(1.5 * _S))),
+    )
+    _line(layer, [(26.4, 14.4), (26.4, 18.9), (21.9, 18.9)], color, 1.5)
+
+
+def _draw_details(layer: ImageDraw.ImageDraw, hover: bool) -> None:
+    """Mint details button, local 274x40 coordinates."""
+    _rr(layer, (0, 0, 274, 40), radius=10, fill=_MINT_HOVER if hover else _MINT)
+
+
+def _draw_close(layer: ImageDraw.ImageDraw, hover: bool) -> None:
+    color = _WHITE if hover else _MUTED
+    _line(layer, [(5, 4), (14, 11)], color, 1)
+    _line(layer, [(14, 4), (5, 11)], color, 1)
+
+
+def _draw_bar(draw: ImageDraw.ImageDraw, y: float, pct: float,
+              thresholds: dict[str, Any]) -> None:
+    filled = max(0, min(_SEGMENTS, int(round(pct / 100.0 * _SEGMENTS))))
+    color = _state_color(pct, thresholds)
+    seg_w = (_CONTENT_W - (_SEGMENTS - 1) * _SEG_GAP) / _SEGMENTS
+    x = 0.0
+    for i in range(_SEGMENTS):
+        _rr(draw, (x, y, x + seg_w, y + 12), radius=2,
+            fill=color if i < filled else _TRACK)
+        x += seg_w + _SEG_GAP
+
+
+def _blend(bg: tuple[int, int, int], color: tuple[int, int, int],
+           alpha: float) -> tuple[int, int, int]:
+    return tuple(int(round(b + (c - b) * alpha)) for b, c in zip(bg, color))
+
+
+def _draw_dot(layer: ImageDraw.ImageDraw, cx: float, cy: float,
+              color: tuple[int, int, int]) -> None:
+    """7px status dot with the former card's soft box-shadow glow."""
+    _ellipse(layer, (cx - 7, cy - 7, cx + 7, cy + 7), fill=_blend(_BG, color, 14 / 255))
+    _ellipse(layer, (cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5), fill=color)
+
+
+@dataclass
+class CardImage:
+    image: Image.Image
+    content_height: int
+    action_rect: tuple[int, int, int, int] | None = None
+    action_kind: str | None = None
+
+
+# ---------- card renderer ----------
+
+def _content(state: dict[str, Any], hover: str | None,
+             scroll: int) -> tuple[Image.Image, int, tuple[int, int, int, int] | None, str | None]:
+    windows = state.get("windows") or []
+    primary_idx = None
+    for idx, item in enumerate(windows):
+        if item.get("primary"):
+            primary_idx = idx
+            break
+    if primary_idx is None and windows:
+        primary_idx = 0
+    primary = windows[primary_idx] if primary_idx is not None else None
+    has_data = bool(primary and (state.get("ok") or state.get("stale")))
+    thresholds = state.get("thresholds") or {}
+
+    width = _CONTENT_W
+    img = Image.new("RGB", (width, 512), _BG)
+    d = ImageDraw.Draw(img)
+
+    f12 = _font("regular", 12)
+    f12s = _font("semibold", 12)
+    f11 = _font("regular", 11)
+    f13 = _font("regular", 13)
+    f13s = _font("semibold", 13)
+    f32 = _font("semibold", 32)
+
+    content_end = 16
+    action_rect: tuple[int, int, int, int] | None = None
+    action_kind: str | None = None
+
+    if has_data:
+        pct = float(primary.get("pct") or 0.0)
+        remaining = max(0.0, 100.0 - pct)
+        d.text((-1, 13), "Plan Credits", font=f12s, fill=_HEAD, anchor="ls")
+        d.text((width, 13), f"Remaining {remaining:.2f}%", font=f11, fill=_MUTED, anchor="rs")
+        number = f"{pct:.2f}"
+        d.text((-1, 55), number, font=f32, fill=_WHITE, anchor="ls")
+        unit_x = d.textlength(number, font=f32) + 3
+        d.text((unit_x - 1, 55), "% used", font=f13, fill=_MUTED, anchor="ls")
+        _paste(img, 0, 74, width, 12,
+               lambda pd: _draw_bar(pd, 0.0, pct, thresholds))
+
+        reset_in_text = primary.get("resetIn") or ""
+        reset_at_text = primary.get("resetAt") or ""
+        if reset_in_text:
+            reset_text = f"Resets in {reset_in_text}"
+            if reset_at_text:
+                reset_text += f" \u00b7 {reset_at_text}"
+        elif reset_at_text:
+            reset_text = f"Resets {reset_at_text}"
+        else:
+            reset_text = "Reset time unavailable"
+        d.text((-1, 107), reset_text, font=_font("regular", 11.5), fill=_RESET, anchor="ls")
+        content_end = 110
+
+        others = [w for i, w in enumerate(windows) if i != primary_idx]
+        if others:
+            block_top = content_end + 12
+            d.line([(0, block_top), (width, block_top)], fill=(51, 51, 51), width=1)
+            row_top = block_top + 10
+            for i, item in enumerate(others):
+                if i:
+                    row_top += 6
+                d.text((-1, row_top + 13), str(item.get("label") or "Quota"),
+                       font=f12, fill=_TEXT, anchor="ls")
+                d.text((width, row_top + 13), f"{float(item.get('pct') or 0.0):.2f}%",
+                       font=f12, fill=_MUTED, anchor="rs")
+                row_top += 17
+            content_end = row_top
+    else:
+        d.text((-1, 13), "Connection", font=f12s, fill=_HEAD, anchor="ls")
+        content_end = 16
+
+    error = state.get("error")
+    if error:
+        err_top = content_end + 8
+        lines = _wrap(str(error), f12, width)
+        for i, line in enumerate(lines):
+            d.text((-1, err_top + 13 + i * 17), line, font=f12, fill=_ERROR, anchor="ls")
+        err_bottom = err_top + max(1, len(lines)) * 17
+        action_top = err_bottom + 12
+        if state.get("loginRunning"):
+            d.text((-1, action_top + 13), "Waiting for browser login...",
+                   font=f12, fill=_MUTED, anchor="ls")
+            content_end = action_top + 17
+        else:
+            fill = _MINT_HOVER if hover == "action" else _MINT
+            _paste(img, 0, action_top, width, 38,
+                   lambda pd: _rr(pd, (0, 0, width, 38), 10, fill=fill))
+            action_kind = "login" if re.search(
+                r"session expired|bl auth login", str(error), re.IGNORECASE,
+            ) else "retry"
+            action_rect = (0, action_top, width, action_top + 38)
+            content_end = action_top + 38
+        if state.get("loginError"):
+            login_lines = _wrap(str(state["loginError"]), f11, width)
+            top = content_end + 8
+            for i, line in enumerate(login_lines):
+                d.text((-1, top + 12 + i * 16), line, font=f11, fill=_MUTED, anchor="ls")
+            content_end = top + len(login_lines) * 16
+    elif primary is None:
+        message = state.get("message") or "Waiting for data..."
+        err_top = content_end + 8
+        lines = _wrap(str(message), f12, width)
+        for i, line in enumerate(lines):
+            d.text((-1, err_top + 13 + i * 17), line, font=f12, fill=_ERROR, anchor="ls")
+        content_end = err_top + len(lines) * 17
+
+    # Button labels sit on top of the shapes.
+    if action_rect is not None:
+        label = "Login" if action_kind == "login" else "Retry"
+        d.text((width / 2, action_rect[1] + 25), label, font=f13s, fill=_DARK, anchor="ms")
+
+    needed = max(_CONTENT_H, content_end)
+    content = img.crop((0, 0, width, needed))
+    visible = content.crop((0, scroll, width, scroll + _CONTENT_H))
+    return visible, needed, action_rect, action_kind
+
+
+def _draw_arrow(layer: ImageDraw.ImageDraw) -> None:
+    """Small diagonal arrow for the details button, local 11x12."""
+    _line(layer, [(0.5, 10), (9, 1)], _DARK, 1)
+    _line(layer, [(9, 1), (3, 1)], _DARK, 1)
+    _line(layer, [(9, 1), (9, 7)], _DARK, 1)
+
+
+def render_card(state: dict[str, Any], hover: str | None = None,
+                scroll: int = 0) -> CardImage:
+    """Render the card to an RGB image plus the scrollable layout metadata."""
+    img = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), _BG)
+    d = ImageDraw.Draw(img)
+
+    windows = state.get("windows") or []
+    primary = next((w for w in windows if w.get("primary")), windows[0] if windows else None)
+    pct = float(primary.get("pct") or 0.0) if primary else 0.0
+    dot_color = _state_color(pct, state.get("thresholds") or {}) if state.get("ok") else _RED
+    _paste(img, 9, 38, 30, 30, lambda pd: _draw_dot(pd, 14.5, 15.0, dot_color))
+    _paste(img, 326, 22, 20, 16, lambda pd: _draw_close(pd, hover == "close"))
+    _paste(img, 20, _FOOTER_TOP, 40, 40,
+           lambda pd: _draw_refresh(pd, hover == "refresh"))
+
+    details_label = None
+    details_start = 0.0
+    if state.get("hasDetails"):
+        _paste(img, _DETAILS_LEFT, _FOOTER_TOP, 274, 40,
+               lambda pd: _draw_details(pd, hover == "details"))
+        details_label = "View details"
+        text_w = _font("semibold", 13).getlength(details_label)
+        arrow_w, gap = 9, 6
+        details_start = (_DETAILS_LEFT + _DETAILS_RIGHT) / 2 - (text_w + gap + arrow_w) / 2
+        ax = int(round(details_start + text_w + gap))
+        _paste(img, ax, 222, 11, 12, _draw_arrow,
+               bg=_MINT_HOVER if hover == "details" else _MINT)
+
+    # Header and provider row.
+    d.text((_PAD_X, 34), "My usage", font=_font("semibold", 15), fill=_TEXT, anchor="ls")
+    d.text((33, 58), str(state.get("name") or "Token Monitor"),
+           font=_font("regular", 12), fill=_PROVIDER, anchor="ls")
+
+    # Scrollable content.
+    content, needed, action_rect, action_kind = _content(state, hover, scroll)
+    img.paste(content, (_PAD_X, _CONTENT_TOP))
+
+    # Footer label.
+    if details_label is not None:
+        d.text((details_start, 233), details_label, font=_font("semibold", 13),
+               fill=_DARK, anchor="ls")
+
+    action_rect_card = None
+    if action_rect is not None:
+        top = _CONTENT_TOP + action_rect[1] - scroll
+        action_rect_card = (_PAD_X, top, _PAD_X + action_rect[2], top + (action_rect[3] - action_rect[1]))
+
+    return CardImage(img, needed, action_rect_card, action_kind)
+
+
+# ---------- Win32 window ----------
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+_WM_DESTROY = 0x0002
+_WM_PAINT = 0x000F
+_WM_CLOSE = 0x0010
+_WM_KEYDOWN = 0x0100
+_WM_MOUSEMOVE = 0x0200
+_WM_LBUTTONUP = 0x0202
+_WM_MOUSEWHEEL = 0x020A
+_WM_MOUSELEAVE = 0x02A3
+_WM_SETCURSOR = 0x0020
+_WM_ERASEBKGND = 0x0014
+_WM_TIMER = 0x0113
+_WM_APP_SHOW = 0x8001
+_WM_APP_HIDE = 0x8002
+_WM_APP_RENDER = 0x8003
+
+_WS_POPUP = 0x80000000
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_TOPMOST = 0x00000008
+_SW_HIDE = 0
+_SW_SHOW = 5
+_SWP_NOACTIVATE = 0x0010
+_HWND_TOPMOST = wt.HWND(-1)
+_IDC_HAND = 32649
+_VK_ESCAPE = 0x1B
+_HTCLIENT = 1
+_TIMER_REFRESH = 1
+
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, ctypes.c_uint, wt.WPARAM, wt.LPARAM)
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", ctypes.c_uint),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wt.HINSTANCE),
+        ("hIcon", wt.HICON),
+        ("hCursor", wt.HANDLE),
+        ("hbrBackground", wt.HBRUSH),
+        ("lpszMenuName", wt.LPCWSTR),
+        ("lpszClassName", wt.LPCWSTR),
+    ]
+
+
+class _PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", wt.HDC),
+        ("fErase", wt.BOOL),
+        ("rcPaint", wt.RECT),
+        ("fRestore", wt.BOOL),
+        ("fIncUpdate", wt.BOOL),
+        ("rgbReserved", ctypes.c_byte * 32),
+    ]
+
+
+class _TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("dwFlags", wt.DWORD),
+        ("hwndTrack", wt.HWND),
+        ("dwHoverTime", wt.DWORD),
+    ]
+
+
+_TME_LEAVE = 0x00000002
+
+_user32.CreateWindowExW.restype = wt.HWND
+_user32.CreateWindowExW.argtypes = [
+    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wt.HWND, wt.HMENU, wt.HINSTANCE, ctypes.c_void_p,
+]
+_user32.DefWindowProcW.restype = ctypes.c_ssize_t
+_user32.DefWindowProcW.argtypes = [wt.HWND, ctypes.c_uint, wt.WPARAM, wt.LPARAM]
+_user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, ctypes.c_uint, ctypes.c_uint]
+_user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+_user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+_user32.PostMessageW.argtypes = [wt.HWND, ctypes.c_uint, wt.WPARAM, wt.LPARAM]
+_user32.BeginPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+_user32.BeginPaint.restype = wt.HDC
+_user32.EndPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+_user32.InvalidateRect.argtypes = [wt.HWND, ctypes.c_void_p, wt.BOOL]
+_user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+_user32.SetForegroundWindow.argtypes = [wt.HWND]
+_user32.SetFocus.argtypes = [wt.HWND]
+_user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+_user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, ctypes.c_uint, ctypes.c_void_p]
+_user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+_user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+_user32.LoadCursorW.restype = wt.HANDLE
+_user32.SetCursor.argtypes = [wt.HANDLE]
+_user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+_user32.MonitorFromPoint.restype = wt.HANDLE
+_user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+_user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+_user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+_user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+_user32.RegisterClassW.restype = ctypes.c_ushort
+_user32.GetForegroundWindow.restype = wt.HWND
+_user32.GetAncestor.restype = wt.HWND
+_user32.GetAncestor.argtypes = [wt.HWND, ctypes.c_uint]
+_user32.DestroyWindow.argtypes = [wt.HWND]
+_user32.PostQuitMessage.argtypes = [ctypes.c_int]
+_user32.TrackMouseEvent.argtypes = [ctypes.POINTER(_TRACKMOUSEEVENT)]
+_user32.SystemParametersInfoW.argtypes = [ctypes.c_uint, ctypes.c_uint,
+                                           ctypes.c_void_p, ctypes.c_uint]
+_user32.GetSystemMetrics.restype = ctypes.c_int
+_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+_kernel32.GetModuleHandleW.restype = wt.HANDLE
+_kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+
+
+def _lo(value: int) -> int:
+    return ctypes.c_short(value & 0xFFFF).value
+
+
+def _hi(value: int) -> int:
+    return ctypes.c_short((value >> 16) & 0xFFFF).value
 
 
 class UsageWindow:
     def __init__(self, app: Any):
         self.app = app
-        self._ready = False
         self._visible = False
+        self._destroyed = False
+        self._pending_show = False
         self._hwnd = 0
         self._ignore_until = 0.0
         self._watch_stop = threading.Event()
-        self._want_show = threading.Event()
-        self._window: Any = None
+        self._scroll = 0
+        self._hover: str | None = None
+        self._img: Image.Image | None = None
+        self._needed = 0
+        self._action_rect: tuple[int, int, int, int] | None = None
+        self._action_kind: str | None = None
+        self._tracking = False
+        self._has_details = False
+        self._hand = _user32.LoadCursorW(None, ctypes.c_void_p(_IDC_HAND))
+        self._wndproc = _WNDPROC(self._on_message)
+        self._class_name = "TokenMonitorCard"
 
     # ----- lifecycle -----
     def start(self) -> None:
-        """Own the main thread until the app quits.
+        """Create the hidden card window and run its message loop.
 
-        The window is created only once something asks for it, so a run that
-        never opens the card never loads WebView2.
+        The window is a plain GDI surface, so creating it costs a few
+        milliseconds and does not load a browser engine.
         """
-        while not self._want_show.wait(0.25):
-            if self.app.is_stopping():
-                return
-        import webview
-
-        window = webview.create_window(
-            "Token Monitor",
-            html=_HTML,
-            js_api=_JsApi(self),
-            width=CARD_WIDTH,
-            height=CARD_HEIGHT,
-            frameless=True,
-            easy_drag=False,
-            resizable=False,
-            hidden=True,
-            on_top=True,
-            shadow=False,
-            focus=True,
-            background_color="#202020",
-        )
-        if window is None:
-            raise RuntimeError("could not create the usage window")
-        self._window = window
-        webview.start(
-            self._on_start,
-            gui="edgechromium",
-            private_mode=False,
-            storage_path=_storage_path(),
-        )
-
-    def _on_start(self) -> None:
-        self._ready = True
-        self._apply_style()
+        if self.app.is_stopping() or self._destroyed:
+            return
+        self._create_window()
         threading.Thread(target=self._focus_watch, daemon=True).start()
-        if self._want_show.is_set():
-            threading.Timer(0.1, self.show).start()
+        if self._pending_show:
+            self._pending_show = False
+            self.show()
+        msg = wt.MSG()
+        while not self._destroyed:
+            ret = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+
+    def _create_window(self) -> None:
+        hinst = _kernel32.GetModuleHandleW(None)
+        wc = _WNDCLASSW()
+        wc.style = 0x0002 | 0x0001  # CS_HREDRAW | CS_VREDRAW
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = hinst
+        wc.hCursor = _user32.LoadCursorW(None, ctypes.c_void_p(32512))  # IDC_ARROW
+        wc.lpszClassName = self._class_name
+        if not _user32.RegisterClassW(ctypes.byref(wc)):
+            err = ctypes.get_last_error()
+            if err != 1410:  # ERROR_CLASS_ALREADY_EXISTS
+                raise ctypes.WinError(err)
+        hwnd = _user32.CreateWindowExW(
+            _WS_EX_TOOLWINDOW | _WS_EX_TOPMOST,
+            self._class_name, "Token Monitor", _WS_POPUP,
+            0, 0, CARD_WIDTH, CARD_HEIGHT,
+            None, None, hinst, None,
+        )
+        if not hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._hwnd = hwnd
 
     def show(self) -> None:
-        if not self._ready:
-            # The main thread creates the window and shows it when ready.
-            self._want_show.set()
+        if self._destroyed or self.app.is_stopping():
             return
+        # Start the click-outside grace period before the message loop sees
+        # the show request; otherwise the watcher can hide the window in the
+        # gap between _visible = True and _show().
+        self._visible = True
+        self._ignore_until = time.time() + 0.5
+        if self._hwnd:
+            _user32.PostMessageW(self._hwnd, _WM_APP_SHOW, 0, 0)
+        else:
+            self._pending_show = True
+
+    def _show(self) -> None:
+        if not self._hwnd or self._destroyed:
+            return
+        self._scroll = 0
+        self._hover = None
+        self._tracking = False
+        self._img = self._render()
+        self._position()
+        _user32.ShowWindow(self._hwnd, _SW_SHOW)
+        self._ignore_until = time.time() + 0.5
         try:
-            self._position()
-            self._window.show()
-            self._visible = True
-            self._apply_style()
-            self._position()
-            self._ignore_until = time.time() + 0.5
-            if self._hwnd:
-                try:
-                    ctypes.windll.user32.SetForegroundWindow(self._hwnd)
-                except Exception:
-                    pass
-            self.notify()
+            _user32.SetForegroundWindow(self._hwnd)
+            _user32.SetFocus(self._hwnd)
         except Exception:
-            log.warning("show card failed", exc_info=True)
-            self._visible = False
+            pass
+        _user32.SetTimer(self._hwnd, _TIMER_REFRESH, 30000, None)
+        _user32.InvalidateRect(self._hwnd, None, True)
 
     def hide(self) -> None:
         self._visible = False
-        if self._window is None:
+        if self._hwnd:
+            _user32.PostMessageW(self._hwnd, _WM_APP_HIDE, 0, 0)
+
+    def _hide(self) -> None:
+        if not self._hwnd:
             return
         try:
-            self._window.hide()
+            _user32.KillTimer(self._hwnd, _TIMER_REFRESH)
+            _user32.ShowWindow(self._hwnd, _SW_HIDE)
         except Exception:
             log.warning("hide card failed", exc_info=True)
 
@@ -223,19 +686,23 @@ class UsageWindow:
 
     def destroy(self) -> None:
         self._visible = False
+        self._destroyed = True
         self._watch_stop.set()
-        if self._window is None:
-            return
-        try:
-            self._window.destroy()
-        except Exception:
-            pass
+        if self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, _WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+
+    def notify(self) -> None:
+        if self._visible and self._hwnd:
+            _user32.PostMessageW(self._hwnd, _WM_APP_RENDER, 0, 0)
 
     def _focus_watch(self) -> None:
         """Hide when another window becomes foreground, mirroring a Windows
         tray flyout's click-outside behavior. The short grace period lets
-        show() take focus before the first check."""
-        user32 = ctypes.windll.user32
+        _show() take focus before the first check."""
+        user32 = _user32
         while not self._watch_stop.wait(0.15 if self._visible else 1.0):
             if not (self._visible and self._hwnd):
                 continue
@@ -249,23 +716,14 @@ class UsageWindow:
             if root != self._hwnd:
                 self.hide()
 
-    def notify(self) -> None:
-        if not (self._visible and self._ready and self._window is not None):
-            return
-        try:
-            self._window.evaluate_js("window.loadUsage && window.loadUsage()")
-        except Exception:
-            log.warning("card refresh push failed", exc_info=True)
-
-    # ----- positioning / native styling -----
+    # ----- positioning -----
     def _position(self) -> None:
-        """Anchor to the bottom-right of the monitor containing the cursor,
-        like a Windows tray flyout."""
-        user32 = ctypes.windll.user32
-        point = _POINT()
+        """Anchor to the bottom-right of the monitor containing the cursor."""
+        user32 = _user32
+        point = wt.POINT()
         if not user32.GetCursorPos(ctypes.byref(point)):
             return
-        work = _RECT()
+        work = wt.RECT()
         placed = False
         try:
             monitor = user32.MonitorFromPoint(point, 2)  # MONITOR_DEFAULTTONEAREST
@@ -283,47 +741,66 @@ class UsageWindow:
             work.bottom = user32.GetSystemMetrics(1)
         x = max(work.left, work.right - ANCHOR_RIGHT_GAP)
         y = max(work.top, work.bottom - ANCHOR_BOTTOM_GAP)
-        try:
-            self._window.move(x, y)
-        except Exception:
-            log.warning("card move failed", exc_info=True)
+        _user32.SetWindowPos(
+            self._hwnd, _HWND_TOPMOST, x, y, CARD_WIDTH, CARD_HEIGHT, _SWP_NOACTIVATE,
+        )
 
-    def _native_handle(self) -> int:
-        try:
-            native = self._window.native
-        except Exception:
-            return 0
-        for _ in range(6):
-            raw = getattr(native, "Handle", None) or getattr(native, "hwnd", None)
-            try:
-                value = int(str(raw)) if raw is not None else 0
-            except (TypeError, ValueError):
-                value = 0
-            if value:
-                return value
-            time.sleep(0.03)
-            try:
-                native = self._window.native
-            except Exception:
-                return 0
-        return 0
+    # ----- rendering -----
+    def _render(self) -> Image.Image:
+        state = self.state()
+        result = render_card(state, self._hover, self._scroll)
+        max_scroll = max(0, result.content_height - _CONTENT_H)
+        if self._scroll > max_scroll:
+            self._scroll = max_scroll
+            result = render_card(state, self._hover, self._scroll)
+        self._needed = result.content_height
+        self._action_rect = result.action_rect
+        self._action_kind = result.action_kind
+        self._has_details = bool(state.get("hasDetails"))
+        return result.image
 
-    def _apply_style(self) -> None:
-        self._hwnd = self._native_handle()
-        if not self._hwnd:
+    def _invalidate(self) -> None:
+        self._img = None
+        if self._hwnd:
+            _user32.InvalidateRect(self._hwnd, None, True)
+
+    def _hover_at(self, x: int, y: int) -> str | None:
+        if 322 <= x <= 348 and 12 <= y <= 42:
+            return "close"
+        if 16 <= x <= 64 and 203 <= y <= 251:
+            return "refresh"
+        if self._has_details and _DETAILS_LEFT <= x <= _DETAILS_RIGHT and 207 <= y <= 247:
+            return "details"
+        rect = self._action_rect
+        if rect is not None and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] \
+                and _CONTENT_TOP <= y <= _CONTENT_BOTTOM:
+            return "action"
+        return None
+
+    # ----- actions -----
+    def refresh(self) -> None:
+        try:
+            self.app.refresh_async()
+        except Exception:
+            pass
+
+    def login(self) -> None:
+        self.hide()
+        try:
+            self.app.start_bailian_login()
+        except Exception:
+            pass
+
+    def open_details(self) -> None:
+        url = self._details_url()
+        if not url:
             return
-        user32 = ctypes.windll.user32
+        self.hide()
         try:
-            ex_style = user32.GetWindowLongW(self._hwnd, -20)
-            user32.SetWindowLongW(self._hwnd, -20, ex_style | 0x80)  # WS_EX_TOOLWINDOW
-            user32.SetWindowPos(
-                self._hwnd, 0, 0, 0, 0, 0,
-                0x0001 | 0x0002 | 0x0020,  # NOSIZE | NOMOVE | FRAMECHANGED
-            )
+            webbrowser.open(url)
         except Exception:
-            log.warning("card styling failed", exc_info=True)
+            pass
 
-    # ----- data / actions -----
     def _details_url(self) -> str:
         cfg = None
         if hasattr(self.app, "_bailian_cfg"):
@@ -387,223 +864,126 @@ class UsageWindow:
             return None
         return str(cfg.get("name") or "Bailian Token Plan")
 
-    def refresh(self) -> None:
+    # ----- window procedure -----
+    def _on_message(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         try:
-            self.app.refresh_async()
+            if msg == _WM_PAINT:
+                self._paint(hwnd)
+                return 0
+            if msg == _WM_ERASEBKGND:
+                return 1
+            if msg == _WM_APP_SHOW:
+                self._show()
+                return 0
+            if msg == _WM_APP_HIDE:
+                self._hide()
+                return 0
+            if msg == _WM_APP_RENDER:
+                self._invalidate()
+                return 0
+            if msg == _WM_TIMER and wparam == _TIMER_REFRESH:
+                self._invalidate()
+                return 0
+            if msg == _WM_MOUSEMOVE:
+                hover = self._hover_at(_lo(lparam), _hi(lparam))
+                if not self._tracking:
+                    track = _TRACKMOUSEEVENT()
+                    track.cbSize = ctypes.sizeof(_TRACKMOUSEEVENT)
+                    track.dwFlags = _TME_LEAVE
+                    track.hwndTrack = hwnd
+                    _user32.TrackMouseEvent(ctypes.byref(track))
+                    self._tracking = True
+                if hover != self._hover:
+                    self._hover = hover
+                    self._invalidate()
+                return 0
+            if msg == _WM_MOUSELEAVE:
+                self._tracking = False
+                if self._hover is not None:
+                    self._hover = None
+                    self._invalidate()
+                return 0
+            if msg == _WM_SETCURSOR:
+                if (lparam & 0xFFFF) == _HTCLIENT and self._hover:
+                    _user32.SetCursor(self._hand)
+                    return 1
+                return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+            if msg == _WM_LBUTTONUP:
+                hover = self._hover_at(_lo(lparam), _hi(lparam))
+                if hover == "close":
+                    self.hide()
+                elif hover == "refresh":
+                    self.refresh()
+                elif hover == "details":
+                    self.open_details()
+                elif hover == "action":
+                    if self._action_kind == "login":
+                        self.login()
+                    else:
+                        self.refresh()
+                return 0
+            if msg == _WM_MOUSEWHEEL:
+                self._wheel(wparam, lparam)
+                return 0
+            if msg == _WM_KEYDOWN and wparam == _VK_ESCAPE:
+                self.hide()
+                return 0
+            if msg == _WM_CLOSE:
+                _user32.DestroyWindow(hwnd)
+                return 0
+            if msg == _WM_DESTROY:
+                self._hwnd = 0
+                _user32.PostQuitMessage(0)
+                return 0
         except Exception:
-            pass
+            log.warning("card message %#x failed", msg, exc_info=True)
+        return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-    def login(self) -> None:
-        self.hide()
-        try:
-            self.app.start_bailian_login()
-        except Exception:
-            pass
-
-    def open_details(self) -> None:
-        url = self._details_url()
-        if not url:
+    def _wheel(self, wparam: int, lparam: int) -> None:
+        if self._needed <= _CONTENT_H or not self._hwnd:
             return
-        self.hide()
+        point = wt.POINT(_lo(lparam), _hi(lparam))
+        _user32.ScreenToClient(self._hwnd, ctypes.byref(point))
+        if not (_PAD_X <= point.x < _PAD_X + _CONTENT_W
+                and _CONTENT_TOP <= point.y < _CONTENT_BOTTOM):
+            return
+        steps = _hi(wparam) // 120
+        if not steps:
+            return
+        maximum = self._needed - _CONTENT_H
+        self._scroll = max(0, min(maximum, self._scroll - steps * 40))
+        self._invalidate()
+
+    def _paint(self, hwnd: int) -> None:
+        ps = _PAINTSTRUCT()
+        hdc = _user32.BeginPaint(hwnd, ctypes.byref(ps))
         try:
-            webbrowser.open(url)
+            if self._img is None:
+                self._img = self._render()
+            ImageWin.Dib(self._img).draw(hdc, (0, 0, CARD_WIDTH, CARD_HEIGHT))
         except Exception:
-            pass
+            log.warning("card paint failed", exc_info=True)
+        finally:
+            _user32.EndPaint(hwnd, ctypes.byref(ps))
 
 
-_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="color-scheme" content="dark">
-<style>
-  :root {
-    --bg: #202020;
-    --text: #f5f5f5;
-    --muted: #a6a6a6;
-    --line: #3a3a3a;
-    --track: #3a3a3a;
-    --mint: #66e3b4;
-  }
-  html, body {
-    margin: 0; width: 100%; height: 100%; overflow: hidden;
-    background: var(--bg); color: var(--text);
-    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-    -webkit-user-select: none; user-select: none;
-  }
-  body { display: flex; }
-  .card {
-    width: 100%; height: 100%; box-sizing: border-box;
-    padding: 16px 20px 14px; display: flex; flex-direction: column;
-    background: #202020;
-  }
-  .header { display: flex; justify-content: space-between; align-items: center; height: 24px; }
-  .title { font-size: 15px; font-weight: 600; letter-spacing: .1px; }
-  .close {
-    border: 0; background: transparent; color: var(--muted); font-size: 18px;
-    line-height: 1; cursor: pointer; padding: 0 2px; font-family: inherit;
-  }
-  .close:hover { color: #fff; }
-  .provider { display: flex; align-items: center; gap: 7px; margin-top: 5px; color: #aab1bd; font-size: 12px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #6b7280; }
-  .content { flex: 1; min-height: 0; overflow-y: auto; margin-top: 14px; scrollbar-width: none; }
-  .content::-webkit-scrollbar { display: none; }
-  .section-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; font-weight: 600; color: #dfe4ec; }
-  .muted { color: var(--muted); font-size: 11px; font-weight: 400; }
-  .big { font-size: 32px; font-weight: 600; letter-spacing: -.6px; margin-top: 4px; color: #fff; }
-  .big .unit { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 3px; letter-spacing: 0; }
-  .bar { display: flex; gap: 3px; margin: 11px 0 9px; height: 12px; align-items: stretch; }
-  .bar i { flex: 1; border-radius: 2px; background: var(--track); }
-  .reset { font-size: 11.5px; color: #c8c8c8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .others { margin-top: 12px; padding-top: 10px; border-top: 1px solid #333333; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-  .others > div { display: flex; justify-content: space-between; }
-  .error { font-size: 12px; color: #f1a3a3; line-height: 1.45; margin: 8px 0 12px; word-break: break-word; }
-  .login-error { margin-top: 8px; word-break: break-word; }
-  .primary {
-    border: 0; border-radius: 10px; background: var(--mint); color: #0b1512;
-    font-family: inherit; font-size: 13px; font-weight: 600; height: 38px;
-    width: 100%; cursor: pointer;
-  }
-  .primary:hover { background: #7bf0c2; }
-  .footer { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
-  .icon {
-    width: 40px; height: 40px; flex: 0 0 40px; border-radius: 50%;
-    border: 1px solid var(--line); background: transparent; color: #c9d0da;
-    cursor: pointer; display: flex; align-items: center;
-    justify-content: center; padding: 0; font-family: inherit;
-  }
-  .icon svg { width: 18px; height: 18px; display: block; }
-  .icon path {
-    fill: none; stroke: currentColor; stroke-width: 2;
-    stroke-linecap: round; stroke-linejoin: round;
-  }
-  .icon:hover { background: #2c2c2c; color: #fff; }
-  .details { margin-top: 0; height: 40px; width: auto; flex: 1; }
-</style>
-</head>
-<body>
-<div class="card">
-  <div class="header">
-    <span class="title">My usage</span>
-    <button class="close" onclick="hideCard()" title="Close">&times;</button>
-  </div>
-  <div class="provider"><span class="dot" id="dot"></span><span id="provider">Bailian Token Plan</span></div>
-  <div class="content" id="content"></div>
-  <div class="footer">
-    <button class="icon" onclick="refresh()" title="Refresh" aria-label="Refresh">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M20.5 12a8.5 8.5 0 1 1-2.49-6.01" />
-        <path d="M20.5 4.5v6h-6" />
-      </svg>
-    </button>
-    <button class="primary details" id="details" onclick="details()">View details &nearr;</button>
-  </div>
-</div>
-<script>
-  const SEGMENTS = 40;
-  const state = { current: null };
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-  function esc(value) {
-    return String(value == null ? '' : value).replace(/[&<>"']/g, c => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[c]));
-  }
-  function colorFor(pct) {
-    const t = (state.current && state.current.thresholds) || { warn: 60, alert: 85 };
-    if (pct >= t.alert) return '#ef4444';
-    if (pct >= t.warn) return '#f59e0b';
-    return '#5eead4';
-  }
-  function barHtml(pct) {
-    const filled = Math.max(0, Math.min(SEGMENTS, Math.round(pct / 100 * SEGMENTS)));
-    const color = colorFor(pct);
-    let out = '';
-    for (let i = 0; i < SEGMENTS; i++) {
-      out += '<i style="background:' + (i < filled ? color : 'var(--track)') + '"></i>';
-    }
-    return '<div class="bar">' + out + '</div>';
-  }
-  function actionHtml(s) {
-    if (s.loginRunning) return '<div class="muted">Waiting for browser login...</div>';
-    if (/session expired|bl auth login/i.test(s.error || '')) {
-      return '<button class="primary" onclick="login()">Login</button>';
-    }
-    return '<button class="primary" onclick="refresh()">Retry</button>';
-  }
-  function render(s) {
-    state.current = s;
-    document.getElementById('provider').textContent = s.name || 'Token Monitor';
-    const windows = s.windows || [];
-    const primary = windows.find(w => w.primary) || windows[0];
-    const pct = primary ? primary.pct : 0;
-    const dot = document.getElementById('dot');
-    const dotColor = s.ok ? colorFor(pct) : '#ef4444';
-    dot.style.background = dotColor;
-    dot.style.boxShadow = '0 0 8px ' + dotColor + '44';
 
-    let html = '';
-    if (primary && (s.ok || s.stale)) {
-      const remaining = Math.max(0, 100 - pct);
-      const others = windows.filter(w => w !== primary);
-      const resetText = primary.resetIn
-        ? 'Resets in ' + esc(primary.resetIn) +
-          (primary.resetAt ? ' &middot; ' + esc(primary.resetAt) : '')
-        : (primary.resetAt ? 'Resets ' + esc(primary.resetAt) : 'Reset time unavailable');
-      html +=
-        '<div class="section-head"><span>Plan Credits</span><span class="muted">Remaining ' +
-          remaining.toFixed(2) + '%</span></div>' +
-        '<div class="big">' + Number(pct).toFixed(2) + '<span class="unit">% used</span></div>' +
-        barHtml(pct) +
-        '<div class="reset">' + resetText + '</div>' +
-        (others.length ? '<div class="others">' + others.map(w =>
-          '<div><span>' + esc(w.label) + '</span><span class="muted">' +
-          Number(w.pct).toFixed(2) + '%</span></div>').join('') + '</div>' : '');
-    } else {
-      html += '<div class="section-head"><span>Connection</span></div>';
-    }
-    if (s.error) {
-      html += '<div class="error">' + esc(s.error) + '</div>' + actionHtml(s) +
-        (s.loginError ? '<div class="muted login-error">' + esc(s.loginError) + '</div>' : '');
-    } else if (!primary) {
-      html += '<div class="error">' + esc(s.message || 'Waiting for data...') + '</div>';
-    }
-    document.getElementById('content').innerHTML = html;
-    document.getElementById('details').style.display = s.hasDetails ? '' : 'none';
-  }
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
 
-  async function loadUsage() {
-    if (!window.pywebview || !window.pywebview.api) return;
-    try {
-      const snapshot = await window.pywebview.api.state();
-      render(snapshot);
-    } catch (e) {}
-  }
-  window.loadUsage = loadUsage;
 
-  function refresh() {
-    if (window.pywebview) window.pywebview.api.refresh();
-    setTimeout(loadUsage, 800);
-    setTimeout(loadUsage, 2500);
-  }
-  function login() {
-    if (window.pywebview) window.pywebview.api.login();
-  }
-  function details() {
-    if (window.pywebview) window.pywebview.api.details();
-  }
-  function hideCard() {
-    if (window.pywebview) window.pywebview.api.hide();
-  }
-
-  window.addEventListener('pywebviewready', loadUsage);
-  document.addEventListener('DOMContentLoaded', () => {
-    loadUsage();
-    setInterval(() => { if (!document.hidden) loadUsage(); }, 5000);
-  });
-  document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') hideCard();
-  });
-</script>
-</body>
-</html>
-"""
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_ulong),
+    ]

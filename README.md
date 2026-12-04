@@ -2,8 +2,8 @@
 
 轻量 Windows 桌面小插件，只监控阿里云百炼 Token Plan 的配额用量。
 
-依赖：`pystray` + `Pillow` + `requests` + `pywebview`。用量卡片用 Windows 自带的
-WebView2 渲染。启动后驻留系统托盘，左键打开卡片。
+依赖：`pystray` + `Pillow` + `requests`。用量卡片是 Pillow 绘制的无边框原生窗口，
+不加载浏览器内核。启动后驻留系统托盘，左键打开卡片。
 
 ## 快速开始
 
@@ -34,21 +34,20 @@ python monitor.py
 
 ## 启动与内存
 
-卡片窗口在第一次点托盘时才创建，不在启动时创建。WebView2 初始化要几秒、占几十 MB，
-启动时创建会让托盘图标晚出现十秒左右。
+卡片是原生窗口：Pillow 直接画成位图，由 Windows 贴到屏幕上。不加载浏览器内核，
+打开卡片没有初始化等待，关闭后也不占用额外进程。
 
-实测（Python 3.12，本机）：
+实测（Python 3.12，本机，冻结 exe，完成一次额度抓取后，整组进程）：
 
-| 阶段 | 耗时 | 进程内存 |
+| 阶段 | 耗时 | 工作集 |
 | --- | --- | --- |
-| 托盘图标出现 | 0.4 秒 | 22 MB |
-| 卡片首次打开 | 约 3.5 秒 | 约 100 MB |
+| 托盘就绪，未开卡片 | 约 0.5 秒 | 约 55 MB |
+| 卡片打开 | 即时 | 约 60 MB |
 
-卡片打开后窗口常驻，内存保持约 100 MB，直到退出程序。
+任务管理器"内存"列（私有工作集）约 33 MB。卡片打开后不再增长，也没有 `msedgewebview2` 子进程。
 
-WebView2 的 profile 存在 `%APPDATA%\TokenMonitor\webview`。pywebview 默认的
-private 模式每次启动都用一个刚创建就被删掉的临时目录，初始化会从约 2 秒变成约 9 秒，
-还可能直接失败。
+上一版用 WebView2 渲染卡片。打开一次后 Python 进程约 107 MB，另有 6 个
+`msedgewebview2.exe` 合计约 320 MB；隐藏卡片不会释放，首次打开还要等约 3.5 秒。
 
 ## 配置说明
 
@@ -178,16 +177,16 @@ pip install -r requirements.txt pyinstaller
 python -m PyInstaller TokenMonitor.spec --noconfirm
 ```
 
-输出在 `dist\TokenMonitor.exe`。PyInstaller 会把 pywebview 和 WebView2
-所需的 .NET 组件打进 exe；目标机仍需要 Microsoft Edge WebView2 Runtime
-（Windows 10/11 通常自带）。exe 图标用 `credits-monitor-icon.ico`。
-第二次启动同一个程序会直接退出，不会叠出第二个托盘图标。
+输出在 `dist\TokenMonitor.exe`。exe 图标用 `credits-monitor-icon.ico`。
+第二次启动同一个程序会直接退出，不会叠出第二个托盘图标；升级时先退出旧实例，
+再启动新 exe。
 
 ## 常见问题
 
 - **托盘没反应**：Windows 11 下默认会隐藏未识别图标，右键任务栏上的"隐藏的图标"
   小箭头里可以调出。也可能是刚启动，等一秒再点。
 - **卡片报错**：左键打开卡片看错误文字。多数是 Console 会话过期，点 Login 即可。
-- **卡片打不开**：确认系统有 Microsoft Edge WebView2 Runtime。缺失时安装
-  Evergreen Runtime 后重启程序。卡片起不来时托盘图标、刷新和通知仍然工作。
-- **第一次点卡片要等几秒**：WebView2 首次初始化约 3.5 秒，之后再开是即时的。
+- **卡片打不开**：查看 `tokenmonitor.log`。卡片是原生窗口，渲染失败会记录异常；
+  卡片起不来时托盘图标、刷新和通知仍然工作。
+- **升级后启动没反应**：旧实例还在运行（单实例互斥）。先在托盘菜单里 Quit，
+  再启动新 exe。

@@ -16,6 +16,8 @@ build/
 build_updated/
 dist/
 dist_updated/
+build-next*/
+dist-next/
 
 # Agent 配置（本地）
 .agents/

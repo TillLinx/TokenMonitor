@@ -180,7 +180,8 @@ python -m PyInstaller TokenMonitor.spec --noconfirm
 
 输出在 `dist\TokenMonitor.exe`。PyInstaller 会把 pywebview 和 WebView2
 所需的 .NET 组件打进 exe；目标机仍需要 Microsoft Edge WebView2 Runtime
-（Windows 10/11 通常自带）。第二次启动同一个程序会直接退出，不会叠出第二个托盘图标。
+（Windows 10/11 通常自带）。exe 图标用 `credits-monitor-icon.ico`。
+第二次启动同一个程序会直接退出，不会叠出第二个托盘图标。
 
 ## 常见问题
 

@@ -311,6 +311,10 @@ def _content(state: dict[str, Any], hover: str | None,
         d.text((-1, 55), number, font=f32, fill=_WHITE, anchor="ls")
         unit_x = d.textlength(number, font=f32) + 3
         d.text((unit_x - 1, 55), "% used", font=f13, fill=_MUTED, anchor="ls")
+        used, total = primary.get("used"), primary.get("total")
+        if used is not None and total:
+            d.text((width, 55), f"{used:,.0f} / {total:,.0f}",
+                   font=f13, fill=_MUTED, anchor="rs")
         _paste(img, 0, 74, width, 12,
                lambda pd: _draw_bar(pd, 0.0, pct, thresholds))
 
@@ -851,6 +855,8 @@ class UsageWindow:
                     "primary": bool(item.get("primary")),
                     "resetIn": reset_in(reset_ms),
                     "resetAt": reset_at(reset_ms),
+                    "total": item.get("total"),
+                    "used": item.get("used"),
                 })
 
         addon = None

@@ -145,7 +145,9 @@ _BAILIAN_GATEWAY = {
     ("ap-southeast-1", "domestic"): ("modelstudio-cs.console.aliyun.com", "IntlBroadScopeAspnGateway"),
     ("ap-southeast-1", "international"): ("bailian-singapore-cs.alibabacloud.com", "IntlBroadScopeAspnGateway"),
 }
-_BAILIAN_WINDOW_RE = re.compile(r"^per(\d+)(Hour|Day|Week|Month)(Percentage|ResetTime)$")
+_BAILIAN_WINDOW_RE = re.compile(
+    r"^per(\d+)(Hour|Day|Week|Month)(Percentage|ResetTime|TotalCredits|UsedCredits)$"
+)
 _BAILIAN_WINDOW_HOURS = {"Hour": 1, "Day": 24, "Week": 168, "Month": 720}
 _BAILIAN_ACS_ACTION = "GenerateCLIAccessToken"
 _BAILIAN_ACS_VERSION = "2026-02-10"
@@ -479,7 +481,10 @@ def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
         if pct is None and reset is None:
             continue
         pct_used = None if pct is None else max(0.0, min(100.0, pct * 100.0))
-        parsed.append({"count": count, "unit": unit, "pct": pct_used, "reset": reset})
+        parsed.append({
+            "count": count, "unit": unit, "pct": pct_used, "reset": reset,
+            "total": entry.get("TotalCredits"), "used": entry.get("UsedCredits"),
+        })
     parsed.sort(key=lambda w: w["count"] * _BAILIAN_WINDOW_HOURS[w["unit"]])
 
     primary_window = next(
@@ -506,6 +511,8 @@ def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
                 "label": _bailian_window_title(w["count"], w["unit"]),
                 "pct": w["pct"],
                 "reset_ms": w.get("reset"),
+                "total": w.get("total"),
+                "used": w.get("used"),
                 "primary": w is primary_window,
             }
             for w in parsed

@@ -18,6 +18,7 @@ python monitor.py
 ## 交互
 
 - **左键单击托盘图标**：打开用量卡片。卡片显示当月已用百分比、剩余百分比、
+  已用／总额 Credits（绝对值，取自网关的 `per1MonthUsedCredits`／`per1MonthTotalCredits`）、
   分段进度条、重置时间，以及其他配额窗口。有额度包时，provider 行右侧显示
   额度包剩余 Credits 和剩余百分比。
 - **关闭卡片**：Esc、再点托盘图标，或点击屏幕其他位置。

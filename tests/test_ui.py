@@ -34,7 +34,7 @@ def _window(pct, reset_ms=None):
 
 
 def _state(ok=True, pct=34.56, windows=None, error=None, login_running=False,
-           details=True, stale=False, message=""):
+           details=True, stale=False, message="", addon=None):
     if windows is None:
         windows = [{
             "label": "Monthly", "pct": pct, "primary": True,
@@ -43,6 +43,7 @@ def _state(ok=True, pct=34.56, windows=None, error=None, login_running=False,
     return {
         "ok": ok, "stale": stale, "name": "Bailian Token Plan",
         "error": error, "message": message, "windows": windows,
+        "addon": addon,
         "thresholds": {"warn": 60.0, "alert": 85.0},
         "loginRunning": login_running, "loginError": None, "hasDetails": details,
     }
@@ -142,6 +143,35 @@ def test_render_card_has_the_expected_size_and_background():
     assert res.image.size == (ui.CARD_WIDTH, ui.CARD_HEIGHT)
     assert res.image.getpixel((0, 0)) == (32, 32, 32)
     assert res.image.getpixel((ui.CARD_WIDTH - 1, ui.CARD_HEIGHT - 1)) == (32, 32, 32)
+
+
+def test_state_formats_the_active_addon_package():
+    snap = Snapshot(
+        primary=100.0, ok=True, windows=[_window(100.0)],
+        addon={
+            "count": 1, "total": 20000.0, "remaining": 14743.84,
+            "expires_ms": 1799942400000,
+        },
+    )
+    state = _card(_StubApp([("Bailian Token Plan", snap)])).state()
+    addon = state["addon"]
+    assert addon["count"] == 1
+    assert addon["remaining"] == 14743.84
+    assert addon["leftPct"] == 73.72
+    assert addon["expiresAt"]
+
+
+def test_render_card_includes_the_addon_badge():
+    addon = {
+        "count": 1, "total": 20000.0, "remaining": 14743.84, "leftPct": 73.72,
+        "expiresIn": "32d", "expiresAt": "2027-01-15 00:00",
+    }
+    res = ui.render_card(_state(pct=100.0, addon=addon))
+    assert res.image.size == (ui.CARD_WIDTH, ui.CARD_HEIGHT)
+    px = res.image.load()
+    ink = sum(1 for x in range(180, 344) for y in range(48, 61)
+              if max(px[x, y]) > 90)
+    assert ink > 40
 
 
 def test_render_card_bar_follows_the_used_percentage():

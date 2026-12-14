@@ -18,7 +18,8 @@ python monitor.py
 ## 交互
 
 - **左键单击托盘图标**：打开用量卡片。卡片显示当月已用百分比、剩余百分比、
-  分段进度条、重置时间，以及其他配额窗口。
+  分段进度条、重置时间，以及其他配额窗口。有额度包时，provider 行右侧显示
+  额度包剩余 Credits 和剩余百分比。
 - **关闭卡片**：Esc、再点托盘图标，或点击屏幕其他位置。
 - **卡片底部**：左侧刷新按钮，右侧 View details，打开百炼 Token Plan 订阅页。
 - **右键菜单**：Show usage、Refresh now、Reload config、Bailian login (browser)
@@ -135,7 +136,8 @@ bl auth login --console
 ```
 
 过期时卡片显示 `console session expired; run: bl auth login --console`，
-并给出 Login 按钮。右键菜单里的 `Bailian login (browser)` 会在后台执行同一条命令，
+并给出 Login 按钮。额度包（用量包）通过同一个 Console 网关的 `addon/summary`
+读取，无需额外配置；卡片在 provider 行右侧显示 `Add-on 剩余 / 剩余%`。右键菜单里的 `Bailian login (browser)` 会在后台执行同一条命令，
 浏览器登录完成后自动重载配置并刷新。登录超过 5 分钟会超时，菜单里可以取消。
 
 #### 鉴权字段

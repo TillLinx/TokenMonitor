@@ -427,8 +427,17 @@ def render_card(state: dict[str, Any], hover: str | None = None,
 
     # Header and provider row.
     d.text((_PAD_X, 34), "My usage", font=_font("semibold", 15), fill=_TEXT, anchor="ls")
-    d.text((33, 58), str(state.get("name") or "Token Monitor"),
-           font=_font("regular", 12), fill=_PROVIDER, anchor="ls")
+    name = str(state.get("name") or "Token Monitor")
+    d.text((33, 58), name, font=_font("regular", 12), fill=_PROVIDER, anchor="ls")
+    addon = state.get("addon")
+    if addon:
+        f11 = _font("regular", 11)
+        left_pct = float(addon.get("leftPct") or 0.0)
+        remaining = float(addon.get("remaining") or 0.0)
+        text = f"Add-on {remaining:,.2f} left · {left_pct:.2f}%"
+        if 33 + _font("regular", 12).getlength(name) + 12 + f11.getlength(text) > _DETAILS_RIGHT:
+            text = f"Add-on {left_pct:.2f}% left"
+        d.text((_DETAILS_RIGHT, 58), text, font=f11, fill=_MUTED, anchor="rs")
 
     # Scrollable content.
     content, needed, action_rect, action_kind = _content(state, hover, scroll)
@@ -844,6 +853,21 @@ class UsageWindow:
                     "resetAt": reset_at(reset_ms),
                 })
 
+        addon = None
+        raw_addon = getattr(snap, "addon", None) if snap is not None else None
+        if raw_addon:
+            total = float(raw_addon.get("total") or 0.0)
+            remaining = float(raw_addon.get("remaining") or 0.0)
+            if total > 0:
+                addon = {
+                    "count": int(raw_addon.get("count") or 0),
+                    "total": round(total, 2),
+                    "remaining": round(remaining, 2),
+                    "leftPct": round(max(0.0, min(100.0, remaining / total * 100.0)), 2),
+                    "expiresIn": reset_in(raw_addon.get("expires_ms")),
+                    "expiresAt": reset_at(raw_addon.get("expires_ms")),
+                }
+
         return {
             "ok": bool(snap is not None and snap.ok),
             "stale": bool(snap is not None and snap.stale),
@@ -851,6 +875,7 @@ class UsageWindow:
             "error": error,
             "message": "No provider configured" if snap is None and not error else "",
             "windows": windows,
+            "addon": addon,
             "thresholds": {"warn": WARN_PCT, "alert": ALERT_PCT},
             "loginRunning": bool(getattr(app, "_bailian_login_running", False)),
             "loginError": getattr(app, "_bailian_login_error", None),

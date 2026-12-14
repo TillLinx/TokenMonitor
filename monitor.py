@@ -425,6 +425,7 @@ class App:
         return Snapshot(
             primary=last.primary,
             windows=last.windows,
+            addon=last.addon,
             ok=False,
             stale=True,
             error=error,

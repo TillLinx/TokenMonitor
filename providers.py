@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
@@ -25,6 +26,8 @@ WARN_PCT = 60.0
 ALERT_PCT = 85.0
 
 BAILIAN_TYPES = {"bailian", "bailian_token_plan"}
+
+log = logging.getLogger("tokenmonitor")
 
 
 # ---------- data model ----------
@@ -43,6 +46,8 @@ class Snapshot:
     # Quota windows: label, pct (0-100), reset_ms (epoch ms), primary.
     windows: list[dict[str, Any]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    # Active personal add-on package (用量包), when one exists.
+    addon: dict[str, Any] | None = None
 
 
 # ---------- helpers ----------
@@ -145,6 +150,11 @@ _BAILIAN_WINDOW_HOURS = {"Hour": 1, "Day": 24, "Week": 168, "Month": 720}
 _BAILIAN_ACS_ACTION = "GenerateCLIAccessToken"
 _BAILIAN_ACS_VERSION = "2026-02-10"
 _BAILIAN_ACS_PATH = "/modelstudio/cli/generateAccessToken"
+_BAILIAN_ADDON_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/addon/summary"
+_BAILIAN_ADDON_COMMODITY = {
+    "domestic": "sfm_tokenplansoloaddon_public_cn",
+    "international": "sfm_tokenplansoloaddon_public_intl",
+}
 _BAILIAN_MINT_HOST = {
     "cn-beijing": "modelstudio.cn-beijing.aliyuncs.com",
     "ap-southeast-1": "modelstudio.ap-southeast-1.aliyuncs.com",
@@ -339,6 +349,45 @@ def _bailian_error(payload: Any) -> str | None:
     return None
 
 
+def _bailian_addon_summary(
+    cfg: dict[str, Any],
+    token: str,
+    region: str,
+    site: str,
+    switch_agent: Any,
+    timeout: float,
+) -> dict[str, Any] | None:
+    """Active personal add-on package totals (用量包), or None.
+
+    Same Console gateway and token as the plan usage. Aggregates all active
+    packages; the card only needs the remaining/total credits and the
+    nearest expiry.
+    """
+    code = _BAILIAN_ADDON_COMMODITY.get(site) or _BAILIAN_ADDON_COMMODITY["domestic"]
+    try:
+        payload = _bailian_console_call(
+            _BAILIAN_ADDON_API, {"commodityCode": code},
+            token, region, site, switch_agent, timeout,
+        )
+    except Exception as exc:
+        log.info("addon summary failed: %s", safe_err(exc))
+        return None
+    body = _bailian_unwrap(payload)
+    if not isinstance(body, dict):
+        return None
+    count = int(_to_float(body.get("activeCount")) or 0)
+    total = _to_float(body.get("totalCredits"))
+    remaining = _to_float(body.get("remainingCredits"))
+    if count <= 0 or total is None or remaining is None or total <= 0:
+        return None
+    return {
+        "count": count,
+        "total": total,
+        "remaining": max(0.0, min(total, remaining)),
+        "expires_ms": _to_float(body.get("nearestExpireTime")),
+    }
+
+
 def _bailian_window_title(count: int, unit: str) -> str:
     if unit == "Month":
         return "Monthly"
@@ -412,6 +461,7 @@ def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
             err = f"{err} (AccessKey refresh: {mint_error})"
         return Snapshot(ok=False, error=err, raw=payload)
 
+    addon = _bailian_addon_summary(cfg, token, region, site, switch_agent, timeout)
     body = _bailian_unwrap(payload)
     windows: dict[tuple[int, str], dict[str, float | None]] = {}
     if isinstance(body, dict):
@@ -444,12 +494,13 @@ def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
 
     if primary is None:
         detail = "no quota data" if not parsed else "no usage percentage"
-        return Snapshot(primary=None, ok=False, error=detail, raw=payload)
+        return Snapshot(primary=None, ok=False, error=detail, raw=payload, addon=addon)
 
     return Snapshot(
         primary=primary,
         ok=True,
         raw=payload,
+        addon=addon,
         windows=[
             {
                 "label": _bailian_window_title(w["count"], w["unit"]),

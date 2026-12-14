@@ -69,6 +69,8 @@ def test_access_key_mints_then_retries_once(monkeypatch, tmp_path):
         return "minted-token"
 
     def fake_gateway(api, data, token, region, site, switch_agent, timeout):
+        if api.endswith("/addon/summary"):
+            return _envelope()
         seen.append(token)
         if len(seen) == 1:
             return {"data": {"success": False, "errorCode": "NotLogined"}}
@@ -85,6 +87,50 @@ def test_access_key_mints_then_retries_once(monkeypatch, tmp_path):
     assert snap.ok, snap.error
     assert seen == ["minted-token", "minted-token"]
     assert forces == [False, True]
+
+
+def test_reads_active_addon_summary(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_gateway(api, data, token, region, site, switch_agent, timeout):
+        calls.append((api, data))
+        if api.endswith("/usage"):
+            return _envelope(per1MonthPercentage=1.0, per1MonthResetTime=RESET_MS)
+        if api.endswith("/addon/summary"):
+            return {"data": {"success": True, "DataV2": {"data": {"data": {
+                "remainingCredits": 14743.84,
+                "activeCount": 1,
+                "totalCredits": 20000.0,
+                "nearestExpireTime": 1799942400000,
+            }}}}}
+        raise AssertionError(api)
+
+    monkeypatch.setattr(providers, "_bailian_console_call", fake_gateway)
+    snap = fetch(_cfg(tmp_path), timeout=5)
+    assert snap.ok, snap.error
+    assert snap.addon is not None
+    assert snap.addon["count"] == 1
+    assert abs(snap.addon["total"] - 20000.0) < 1e-6
+    assert abs(snap.addon["remaining"] - 14743.84) < 1e-6
+    addon_data = next(data for api, data in calls if api.endswith("/addon/summary"))
+    assert addon_data["commodityCode"] == "sfm_tokenplansoloaddon_public_cn"
+
+
+def test_addon_summary_absent_without_active_packages(monkeypatch, tmp_path):
+    def fake_gateway(api, data, token, region, site, switch_agent, timeout):
+        if api.endswith("/usage"):
+            return _envelope(per1MonthPercentage=0.5)
+        return {"data": {"success": True, "DataV2": {"data": {"data": {
+            "remainingCredits": 0,
+            "activeCount": 0,
+            "totalCredits": 0,
+            "nearestExpireTime": 0,
+        }}}}}
+
+    monkeypatch.setattr(providers, "_bailian_console_call", fake_gateway)
+    snap = fetch(_cfg(tmp_path), timeout=5)
+    assert snap.ok, snap.error
+    assert snap.addon is None
 
 
 def test_mint_failure_surfaces(monkeypatch, tmp_path):
@@ -154,3 +200,4 @@ def test_snapshot_defaults():
     assert snap.ok is False
     assert snap.stale is False
     assert snap.windows == []
+    assert snap.addon is None

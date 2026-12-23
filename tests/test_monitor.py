@@ -1,7 +1,9 @@
+import json
 import threading
+from datetime import date, timedelta
 
 import monitor
-from providers import Snapshot
+from providers import DailyUsage, Snapshot
 
 
 def _app(**over):
@@ -14,12 +16,16 @@ def _app(**over):
     app._fail_state = {}
     app._last_good = {}
     app._refresh_lock = threading.Lock()
+    app._refresh_flag_lock = threading.Lock()
     app._stop = threading.Event()
     app.icon = None
     app.usage_window = None
     app._last_reload_error = None
     app._bailian_login_running = False
     app._bailian_login_error = None
+    app.daily_usage = {}
+    app._daily_fetched_at = 0.0
+    app._daily_error = None
     for key, value in over.items():
         setattr(app, key, value)
     return app
@@ -156,3 +162,131 @@ def test_repeated_failures_are_throttled(monkeypatch):
     for _ in range(4):
         app.refresh()
     assert len(calls) == 2
+
+
+# ---------- daily usage history ----------
+
+def _zeros():
+    return {"total": 0.0, "input": 0.0, "output": 0.0, "cached": 0.0}
+
+
+def test_merge_daily_keeps_older_days_and_stores_zero_days(monkeypatch):
+    saved = []
+    monkeypatch.setattr(monitor, "_save_usage_history", lambda days: saved.append(days))
+    today = date.today()
+    old_day = (today - timedelta(days=45)).isoformat()
+    stale_day = (today - timedelta(days=3)).isoformat()
+    zero_day = (today - timedelta(days=2)).isoformat()
+    app = _app(daily_usage={
+        old_day: {"total": 10.0, "input": 4.0, "output": 6.0, "cached": 0.0},
+        stale_day: {"total": 999.0, "input": 1.0, "output": 1.0, "cached": 0.0},
+    })
+    app._merge_daily({
+        stale_day: {"total": 50.0, "input": 20.0, "output": 30.0, "cached": 5.0},
+        zero_day: _zeros(),
+    })
+    assert app.daily_usage[old_day]["total"] == 10.0
+    assert app.daily_usage[stale_day]["total"] == 50.0
+    assert app.daily_usage[zero_day] == _zeros()
+    assert saved and saved[-1] == app.daily_usage
+
+
+def test_merge_daily_drops_days_past_the_history_cap(monkeypatch):
+    monkeypatch.setattr(monitor, "_save_usage_history", lambda days: None)
+    today = date.today()
+    expired = (today - timedelta(days=monitor.HISTORY_MAX_DAYS)).isoformat()
+    kept_edge = (today - timedelta(days=monitor.HISTORY_MAX_DAYS - 1)).isoformat()
+    recent = (today - timedelta(days=1)).isoformat()
+    app = _app(daily_usage={expired: {"total": 9.0, "input": 9.0, "output": 0.0, "cached": 0.0}})
+    app._merge_daily({
+        kept_edge: {"total": 2.0, "input": 2.0, "output": 0.0, "cached": 0.0},
+        recent: {"total": 1.0, "input": 1.0, "output": 0.0, "cached": 0.0},
+    })
+    assert expired not in app.daily_usage
+    assert kept_edge in app.daily_usage
+    assert recent in app.daily_usage
+
+
+def test_merge_daily_ignores_empty_fetch(monkeypatch):
+    saved = []
+    monkeypatch.setattr(monitor, "_save_usage_history", lambda days: saved.append(days))
+    day = date.today().isoformat()
+    app = _app(daily_usage={day: {"total": 7.0, "input": 3.0, "output": 4.0, "cached": 0.0}})
+    app._merge_daily({})
+    assert app.daily_usage[day]["total"] == 7.0
+    assert not saved
+
+
+def test_usage_history_roundtrip_and_bad_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(monitor, "_config_dir", lambda: tmp_path)
+    assert monitor._load_usage_history() == {}
+    day = date.today().isoformat()
+    zero_day = (date.today() - timedelta(days=1)).isoformat()
+    monitor._save_usage_history({
+        day: {"total": 12.0, "input": 5.0, "output": 7.0, "cached": 1.0},
+        zero_day: _zeros(),
+    })
+    days = monitor._load_usage_history()
+    assert days[day]["total"] == 12.0
+    assert days[zero_day] == _zeros()
+    (tmp_path / "usage-history.json").write_text("{not json", encoding="utf-8")
+    assert monitor._load_usage_history() == {}
+
+
+def test_usage_history_ignores_days_from_another_source(monkeypatch, tmp_path):
+    monkeypatch.setattr(monitor, "_config_dir", lambda: tmp_path)
+    day = date.today().isoformat()
+    stale = {day: {"total": 100.0, "input": 40.0, "output": 60.0, "cached": 10.0}}
+    (tmp_path / "usage-history.json").write_text(
+        json.dumps({"days": stale}), encoding="utf-8",
+    )
+    assert monitor._load_usage_history() == {}
+    (tmp_path / "usage-history.json").write_text(
+        json.dumps({"source": "other", "days": stale}), encoding="utf-8",
+    )
+    assert monitor._load_usage_history() == {}
+    (tmp_path / "usage-history.json").write_text(
+        json.dumps({"source": monitor.HISTORY_SOURCE, "days": stale}), encoding="utf-8",
+    )
+    assert monitor._load_usage_history()[day]["total"] == 100.0
+
+
+def test_refresh_daily_if_due_is_throttled_and_keeps_history_on_failure(monkeypatch):
+    saved = []
+    monkeypatch.setattr(monitor, "_save_usage_history", lambda days: saved.append(days))
+    calls = []
+    today = date.today().isoformat()
+
+    def fake_daily(cfg, timeout):
+        calls.append(1)
+        return DailyUsage(ok=True, days={
+            today: {"total": 100.0, "input": 40.0, "output": 60.0, "cached": 10.0},
+        })
+
+    monkeypatch.setattr(monitor, "fetch_bailian_daily_usage", fake_daily)
+    app = _app()
+    app._refresh_daily_if_due()
+    assert len(calls) == 1
+    assert app.daily_usage[today]["total"] == 100.0
+    app._refresh_daily_if_due()
+    assert len(calls) == 1  # within DAILY_REFRESH_S
+
+    monkeypatch.setattr(monitor, "fetch_bailian_daily_usage",
+                        lambda cfg, timeout: DailyUsage(error="boom"))
+    app._daily_fetched_at = 0.0
+    app._refresh_daily_if_due()
+    assert app.daily_usage[today]["total"] == 100.0
+    assert app._daily_error == "boom"
+    assert len(saved) == 1
+
+
+def test_refresh_guarded_runs_daily_fetch_after_quota(monkeypatch):
+    order = []
+    app = _app()
+    monkeypatch.setattr(app, "refresh", lambda: order.append("quota"))
+    monkeypatch.setattr(app, "_refresh_daily_if_due", lambda: order.append("daily"))
+    app._refreshing = True
+    app._refresh_pending = False
+    app._refresh_guarded()
+    assert order == ["quota", "daily"]
+    assert app._refreshing is False

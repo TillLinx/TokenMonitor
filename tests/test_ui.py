@@ -1,4 +1,4 @@
-import time
+from datetime import date, timedelta
 
 import ui
 from providers import Snapshot
@@ -66,12 +66,14 @@ def _count_color(img, color, y, x0=20, x1=344, tol=8):
 
 # ---------- formatting ----------
 
-def test_reset_in():
+def test_reset_in(monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr(ui.time, "time", lambda: now)
     assert ui.reset_in(None) == ""
-    assert ui.reset_in((time.time() - 10) * 1000) == "soon"
-    assert ui.reset_in((time.time() + 3 * 86400 + 7200) * 1000) == "3d 2h"
-    assert ui.reset_in((time.time() + 2 * 3600 + 600) * 1000) == "2h 10m"
-    assert ui.reset_in((time.time() + 300) * 1000) == "5m"
+    assert ui.reset_in((now - 10) * 1000) == "soon"
+    assert ui.reset_in((now + 3 * 86400 + 7200) * 1000) == "3d 2h"
+    assert ui.reset_in((now + 2 * 3600 + 600) * 1000) == "2h 10m"
+    assert ui.reset_in((now + 300) * 1000) == "5m"
 
 
 def test_reset_at():
@@ -225,7 +227,7 @@ def test_login_in_progress_shows_no_action_button():
 
 def test_provider_without_details_hides_the_mint_button():
     res = ui.render_card(_state(details=False))
-    assert _count_color(res.image, ui._MINT, 227) == 0
+    assert _count_color(res.image, ui._MINT, ui._FOOTER_TOP + 20) == 0
 
 
 def test_scroll_only_moves_the_content_area():
@@ -264,3 +266,103 @@ def test_details_url_override(monkeypatch):
 
 def test_default_details_url_points_at_the_bailian_console():
     assert ui.DEFAULT_DETAILS_URL.startswith("https://bailian.console.aliyun.com/")
+
+
+# ---------- heatmap ----------
+
+def _heat_state(daily):
+    state = _state(pct=10.0)
+    state["daily"] = daily
+    return state
+
+
+def test_state_carries_daily_usage():
+    snap = Snapshot(primary=20.0, ok=True, windows=[_window(20.0)])
+    app = _StubApp([("Bailian Token Plan", snap)])
+    app.daily_usage = {"2026-12-23": {"total": 1.0, "input": 1.0, "output": 0.0, "cached": 0.0}}
+    state = _card(app).state()
+    assert state["daily"] == app.daily_usage
+
+
+def test_fmt_tokens_and_cache_hit():
+    assert ui._fmt_tokens(450) == "450"
+    assert ui._fmt_tokens(999.6) == "1K"
+    assert ui._fmt_tokens(29500) == "29.5K"
+    assert ui._fmt_tokens(394508) == "394.5K"
+    assert ui._fmt_tokens(999_600) == "1M"
+    assert ui._fmt_tokens(1_500_000) == "1.5M"
+    today = date(2026, 12, 23)
+    daily = {
+        "2026-12-23": {"total": 100, "input": 100, "output": 0, "cached": 25},
+        "2026-12-22": {"total": 100, "input": 0, "output": 100, "cached": 0},
+        "2026-10-01": {"total": 100, "input": 100, "output": 0, "cached": 100},
+    }
+    assert ui._cache_hit_pct(daily, today) == 25.0
+    assert ui._cache_hit_pct({}, today) is None
+    assert ui._heat_level(0, 100) == 0
+    assert ui._heat_level(100, 100) == 4
+
+
+def test_heatmap_renders_levels_no_data_and_zero_usage():
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    zero_day = today - timedelta(days=2)
+    uncovered_day = today - timedelta(days=60)
+    daily = {
+        today.isoformat(): {"total": 100000.0, "input": 40000.0,
+                            "output": 60000.0, "cached": 20000.0},
+        yesterday.isoformat(): {"total": 1000.0, "input": 500.0,
+                                "output": 500.0, "cached": 0.0},
+        zero_day.isoformat(): {"total": 0.0, "input": 0.0,
+                               "output": 0.0, "cached": 0.0},
+    }
+    res = ui.render_card(_heat_state(daily))
+    by_day = {day: (x0, y0, x1, y1) for x0, y0, x1, y1, day in res.heat_cells}
+    assert today.isoformat() in by_day
+    assert uncovered_day.isoformat() in by_day
+    px = res.image.load()
+
+    def center(day):
+        x0, y0, _x1, _y1 = by_day[day]
+        return px[x0 + 5, y0 + 5]
+
+    assert center(today.isoformat()) == ui._MINT
+    assert center(yesterday.isoformat()) == ui._HEAT_LEVELS[1]
+    assert center(zero_day.isoformat()) == ui._HEAT_LEVELS[0]
+    assert center(uncovered_day.isoformat()) == ui._HEAT_EMPTY
+
+
+def test_heatmap_hover_swaps_header_detail():
+    today = date.today()
+    day = today.isoformat()
+    state = _heat_state(
+        {day: {"total": 188744.0, "input": 62081.0, "output": 126215.0, "cached": 25856.0}},
+    )
+    normal = ui.render_card(state).image
+    hovered = ui.render_card(state, hot_day=day).image
+    header = (ui._PAD_X, ui._HEAT_HEADER_Y - 16, ui.CARD_WIDTH - ui._PAD_X, ui._HEAT_HEADER_Y)
+    assert _pixels(normal.crop(header)) != _pixels(hovered.crop(header))
+
+
+def test_heatmap_without_history_draws_an_empty_grid():
+    res = ui.render_card(_state())
+    assert len(res.heat_cells) > 100
+    px = res.image.load()
+    x0, y0, _x1, _y1, _day = res.heat_cells[0]
+    assert px[x0 + 5, y0 + 5] == ui._HEAT_EMPTY
+
+
+def test_heat_day_hit_test_and_footer_hover_coordinates():
+    today = date.today()
+    res = ui.render_card(_heat_state({
+        today.isoformat(): {"total": 10.0, "input": 10.0, "output": 0.0, "cached": 0.0},
+    }))
+    card = _card(_StubApp([]))
+    card._heat_cells = res.heat_cells
+    card._action_rect = None
+    card._has_details = True
+    x0, y0, _x1, _y1, day = next(c for c in res.heat_cells if c[4] == today.isoformat())
+    assert card._heat_day_at(x0 + 2, y0 + 2) == day
+    assert card._heat_day_at(0, 0) is None
+    assert card._hover_at(ui._PAD_X + 10, ui._FOOTER_TOP + 20) == "refresh"
+    assert card._hover_at(ui._DETAILS_LEFT + 10, ui._FOOTER_TOP + 20) == "details"

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from providers import (
     WARN_PCT,
     Snapshot,
     fetch,
+    fetch_bailian_daily_usage,
     safe_err,
 )
 from ui import UsageWindow
@@ -42,6 +44,13 @@ log = logging.getLogger("tokenmonitor")
 APP_DIR = Path(__file__).parent.resolve()
 # A browser login that never completes should not hold a thread for 16 minutes.
 LOGIN_TIMEOUT_S = 300.0
+# Daily token totals come from the telemetry gateway; a slow cadence keeps
+# the extra requests negligible. Quota polling stays on refresh_interval.
+DAILY_REFRESH_S = 900.0
+HISTORY_MAX_DAYS = 366
+# Bump/mark the data source in usage-history.json so days from an older
+# source (e.g. the unscoped monitor series) are not mixed with Token Plan data.
+HISTORY_SOURCE = "bailian_token_plan_personal"
 
 
 def _config_dir() -> Path:
@@ -63,6 +72,54 @@ def _example_source() -> Path | None:
 
 CONFIG_PATH = _config_dir() / "config.json"
 EXAMPLE_PATH = _example_source()
+
+
+# ---------- daily usage history ----------
+
+def _history_path() -> Path:
+    return _config_dir() / "usage-history.json"
+
+
+def _load_usage_history() -> dict[str, dict[str, float]]:
+    """Return days keyed by "YYYY-MM-DD". Bad or missing files read as empty."""
+    try:
+        data = json.loads(_history_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("source") != HISTORY_SOURCE:
+        return {}
+    days: dict[str, dict[str, float]] = {}
+    raw_days = data.get("days")
+    if isinstance(raw_days, dict):
+        for day, entry in raw_days.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                days[str(day)] = {
+                    key: float(entry.get(key) or 0.0)
+                    for key in ("total", "input", "output", "cached")
+                }
+            except (TypeError, ValueError):
+                continue
+    return days
+
+
+def _save_usage_history(days: dict[str, dict[str, float]]) -> None:
+    path = _history_path()
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(
+                {"source": HISTORY_SOURCE, "days": days},
+                ensure_ascii=False, sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        log.warning("usage history save failed", exc_info=True)
 
 
 def _setup_logging() -> None:
@@ -244,6 +301,7 @@ class App:
         self.icon: pystray.Icon | None = None
         self.usage_window: UsageWindow | None = None
         self._refresh_lock = threading.Lock()
+        self._refresh_flag_lock = threading.Lock()
         self._refreshing = False
         self._refresh_pending = False
         self._last_reload_error: str | None = None
@@ -256,6 +314,10 @@ class App:
         self._bailian_login_error: str | None = None
         self._login_proc: subprocess.Popen[str] | None = None
         self._login_cancelled = False
+        self.daily_usage: dict[str, dict[str, float]] = {}
+        self._daily_fetched_at = 0.0
+        self._daily_error: str | None = None
+        self.daily_usage = _load_usage_history()
         self.reload_config()
 
     def _apply_config(self, cfg: dict[str, Any]) -> None:
@@ -285,6 +347,7 @@ class App:
         self.snapshots = []
         self._fail_state = {}
         self._last_good = {}
+        self._daily_fetched_at = 0.0
         self._update_tray()
         self._notify_ui()
         self.refresh_async()
@@ -434,21 +497,69 @@ class App:
     def refresh_async(self):
         """Refresh in the background. Repeated clicks collapse into at most
         one extra pass instead of queueing a fetch each."""
-        if self._refreshing:
-            self._refresh_pending = True
-            return
-        self._refreshing = True
+        with self._refresh_flag_lock:
+            if self._refreshing:
+                self._refresh_pending = True
+                return
+            self._refreshing = True
         threading.Thread(target=self._refresh_guarded, daemon=True).start()
 
     def _refresh_guarded(self) -> None:
-        try:
-            while True:
-                self._refresh_pending = False
+        while True:
+            self._refresh_pending = False
+            try:
                 self.refresh()
+                self._refresh_daily_if_due()
+            except Exception:
+                log.warning("refresh pass failed", exc_info=True)
+            with self._refresh_flag_lock:
                 if not self._refresh_pending:
+                    self._refreshing = False
                     return
-        finally:
-            self._refreshing = False
+
+    # ----- daily usage -----
+    def _refresh_daily_if_due(self) -> None:
+        """Fetch daily token totals outside the quota refresh lock. Failures
+        keep the previous history and never touch the quota reading."""
+        now = time.time()
+        if now - getattr(self, "_daily_fetched_at", 0.0) < DAILY_REFRESH_S:
+            return
+        cfg = self._bailian_cfg()
+        if cfg is None:
+            return
+        self._daily_fetched_at = now
+        try:
+            usage = fetch_bailian_daily_usage(cfg, timeout=self.timeout)
+        except Exception as exc:
+            usage = None
+            err = safe_err(exc)
+        else:
+            err = None if usage.ok else (usage.error or "daily usage unavailable")
+        if usage is None or not usage.ok:
+            if err != getattr(self, "_daily_error", None):
+                log.warning("daily usage fetch failed: %s", err)
+            self._daily_error = err
+            return
+        self._daily_error = None
+        self._merge_daily(usage.days)
+        self._notify_ui()
+
+    def _merge_daily(self, fetched: dict[str, dict[str, float]]) -> None:
+        """Server days overwrite local history; older local-only days stay.
+        Zero days are stored too: a missing date means no record, not zero."""
+        if not fetched:
+            return
+        merged = dict(getattr(self, "daily_usage", {}) or {})
+        for day, entry in fetched.items():
+            merged[day] = {
+                key: float(entry.get(key) or 0.0)
+                for key in ("total", "input", "output", "cached")
+            }
+        cutoff = (date.today() - timedelta(days=HISTORY_MAX_DAYS - 1)).isoformat()
+        self.daily_usage = dict(
+            sorted((d, v) for d, v in merged.items() if d >= cutoff)
+        )
+        _save_usage_history(self.daily_usage)
 
     def _notify_ui(self):
         ui = getattr(self, "usage_window", None)
@@ -534,7 +645,7 @@ class App:
     def _refresh_loop(self):
         next_refresh = time.monotonic() + self.interval
         while not self._stop.wait(max(1.0, next_refresh - time.monotonic())):
-            self.refresh()
+            self.refresh_async()
             next_refresh = time.monotonic() + self.interval
 
     def run(self):

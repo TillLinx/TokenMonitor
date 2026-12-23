@@ -1,4 +1,5 @@
 import time
+from datetime import date, datetime, timedelta
 
 import providers
 from providers import Snapshot, fetch, safe_err
@@ -18,6 +19,26 @@ def _cfg(tmp_path, **extra):
 
 def _envelope(**windows):
     return {"data": {"success": True, "DataV2": {"data": {"data": windows}}}}
+
+
+def _bucket_end_ms(day):
+    """Timestamp of the next local midnight: points mark bucket ends."""
+    return int(datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp() * 1000)
+
+
+def _daily_envelope(series_days):
+    series = []
+    for usage_type in ("total_tokens", "input_tokens", "output_tokens", "cached_tokens"):
+        points = [
+            {"timestamp": _bucket_end_ms(day), "value": entry.get(usage_type, 0.0)}
+            for day, entry in sorted(series_days.items())
+        ]
+        series.append({
+            "metricName": "model_usage",
+            "labels": {"unit": "tokens", "usage_type": usage_type},
+            "points": points,
+        })
+    return {"data": {"success": True, "DataV2": {"data": {"data": {"originData": series}}}}}
 
 
 def test_parses_monthly_window(monkeypatch, tmp_path):
@@ -201,3 +222,104 @@ def test_snapshot_defaults():
     assert snap.stale is False
     assert snap.windows == []
     assert snap.addon is None
+
+
+# ---------- daily usage ----------
+
+def test_daily_usage_parses_buckets_and_maps_end_timestamps(monkeypatch, tmp_path):
+    calls = []
+    day1 = date(2026, 12, 20)
+    day2 = date(2026, 12, 21)
+
+    def fake_gateway(api, data, token, region, site, switch_agent, timeout):
+        calls.append((api, data, switch_agent))
+        return _daily_envelope({
+            day1: {"total_tokens": 1000, "input_tokens": 400,
+                   "output_tokens": 600, "cached_tokens": 100},
+            day2: {"total_tokens": 2000, "input_tokens": 800,
+                   "output_tokens": 1200, "cached_tokens": 0},
+        })
+
+    monkeypatch.setattr(providers, "_bailian_console_call", fake_gateway)
+    usage = providers.fetch_bailian_daily_usage(_cfg(tmp_path), timeout=5)
+    assert usage.ok, usage.error
+    assert usage.days[day1.isoformat()] == {
+        "total": 1000.0, "input": 400.0, "output": 600.0, "cached": 100.0,
+    }
+    assert usage.days[day2.isoformat()]["cached"] == 0.0
+    assert len(calls) == 1
+    api, data, _switch = calls[0]
+    assert api == providers._BAILIAN_MONITOR_API
+    req = data["reqDTO"]
+    assert req["productMode"] == "TokenPlanPersonal"
+    assert "workspaceId" not in req
+    assert req["step"] == 86400
+    assert req["metricFilters"] == [{"metricName": "model_usage", "aggMethod": "sum"}]
+    start_local = datetime.fromtimestamp(req["startTime"] / 1000)
+    assert (start_local.hour, start_local.minute, start_local.second) == (0, 0, 0)
+    assert start_local.date() == date.today() - timedelta(days=29)
+
+
+def test_daily_usage_ignores_image_tokens_series(monkeypatch, tmp_path):
+    day = date(2026, 12, 23)
+    envelope = _daily_envelope({
+        day: {"total_tokens": 500, "input_tokens": 300,
+              "output_tokens": 200, "cached_tokens": 100},
+    })
+    origin = envelope["data"]["DataV2"]["data"]["data"]["originData"]
+    origin.append({
+        "metricName": "model_usage",
+        "labels": {"unit": "tokens", "usage_type": "image_tokens"},
+        "points": [{"timestamp": _bucket_end_ms(day), "value": 12345.0}],
+    })
+    monkeypatch.setattr(providers, "_bailian_console_call", lambda *a, **k: envelope)
+    usage = providers.fetch_bailian_daily_usage(_cfg(tmp_path), timeout=5)
+    assert usage.ok, usage.error
+    assert usage.days[day.isoformat()] == {
+        "total": 500.0, "input": 300.0, "output": 200.0, "cached": 100.0,
+    }
+
+
+def test_daily_usage_reports_gateway_errors(monkeypatch, tmp_path):
+    monkeypatch.setattr(providers, "_bailian_console_call", lambda *a, **k: {
+        "data": {"success": False, "errorCode": "NotAuthorised",
+                 "errorMsg": "no permission"},
+    })
+    usage = providers.fetch_bailian_daily_usage(_cfg(tmp_path), timeout=5)
+    assert not usage.ok
+    assert "permission" in (usage.error or "")
+
+
+def test_daily_usage_access_key_refreshes_expired_session(monkeypatch, tmp_path):
+    forces = []
+    tokens_seen = []
+
+    def fake_mint(ak, sk, region, security_token, timeout, force=False):
+        forces.append(force)
+        return "minted-token"
+
+    def fake_gateway(api, data, token, region, site, switch_agent, timeout):
+        tokens_seen.append(token)
+        if len(tokens_seen) == 1:
+            return {"data": {"success": False, "errorCode": "NotLogined",
+                             "errorMsg": "not logged in"}}
+        return _daily_envelope({date.today(): {"total_tokens": 5}})
+
+    monkeypatch.setattr(providers, "_bailian_minted_token", fake_mint)
+    monkeypatch.setattr(providers, "_bailian_console_call", fake_gateway)
+    usage = providers.fetch_bailian_daily_usage(_cfg(
+        tmp_path,
+        access_token="",
+        access_key_id="test-ak-1234567890",
+        access_key_secret="test-sk-1234567890",
+    ), timeout=5)
+    assert usage.ok, usage.error
+    assert forces == [False, True]
+    assert tokens_seen == ["minted-token", "minted-token"]
+    assert usage.days[date.today().isoformat()]["total"] == 5.0
+
+
+def test_daily_usage_without_session_reports_login_hint(tmp_path):
+    usage = providers.fetch_bailian_daily_usage(_cfg(tmp_path, access_token=""), timeout=5)
+    assert not usage.ok
+    assert "bl auth login --console" in (usage.error or "")

@@ -20,9 +20,11 @@ python monitor.py
 - **左键单击托盘图标**：打开用量卡片。卡片显示当月已用百分比、剩余百分比、
   已用／总额 Credits（绝对值，取自网关的 `per1MonthUsedCredits`／`per1MonthTotalCredits`）、
   分段进度条、重置时间，以及其他配额窗口。有额度包时，provider 行右侧显示
-  额度包剩余 Credits 和剩余百分比。
+  额度包剩余 Credits 和剩余百分比。卡片下方是每日 token 热力图，见下文。
 - **关闭卡片**：Esc、再点托盘图标，或点击屏幕其他位置。
 - **卡片底部**：左侧刷新按钮，右侧 View details，打开百炼 Token Plan 订阅页。
+- **热力图悬停**：鼠标移到某一天的格子上，标题行左侧显示日期，右侧显示当日
+  tokens 与缓存命中率；移开恢复为「Daily tokens」与近 30 天缓存命中率。
 - **右键菜单**：Show usage、Refresh now、Reload config、Bailian login (browser)
   （登录进行中时变成 Cancel login）、Open config folder、Quit。
 - **托盘图标**：透明背景的 Windows 原生风格线性图标，柱状比例对应当月已用比例。
@@ -33,6 +35,34 @@ python monitor.py
 - 黄色小点 — 60% ≤ 用量 < 85%
 - 红色小点 — 用量 ≥ 85%
 - 灰色斜线 — 还没拿到数据，或最近一次抓取失败
+
+## 每日用量热力图
+
+卡片底部固定显示近 20 周的每日 token 热力图，网格左右与上方文字列对齐。每列是一周，每行是周一至周日；
+格子颜色按当日总 tokens 相对窗口最大值的平方根分 4 档，最高档与卡片薄荷绿一致。
+
+数据口径：
+
+- **指标**是网关返回的每日 `total_tokens`（一般接近 input + output，另可能包含
+  image_tokens 等其它类型；input 含缓存命中部分），不是 Credits。不同模型的
+  Credits 单价不同，所以热力图表示活跃度，不是费用。
+- **缓存命中** = `cached_tokens / input_tokens`，与 Token Plan 用量详情页的缓存命中率
+  一致。标题行右侧显示近 30 天汇总值（先加总再相除）；悬停单日显示当日值。
+- **数据来源**是百炼控制台 Token Plan 个人版「用量详情」页同一 Console 接口
+  （`platform-model.getModelMonitorDataWithOss`，带 `productMode: TokenPlanPersonal`）。
+  只统计 Token Plan 套餐调用（`workspace_id=token-plan`）；按量计费 API Key 的
+  模型用量、以及未带该参数的监控数据都不在这里。网关只保留最近 30 天。
+- **历史累积**：每次拉到的最近 30 天每日点会覆盖合并进同目录的
+  `usage-history.json`；超过 30 天的日期保留在本地文件中，最多保存 366 天。
+  换账号时删除该文件，避免旧账号历史混入。文件带数据源标记，旧版本用错口径
+  生成的历史会被自动忽略。没有记录的日期（历史开始前，或本机长时间未运行
+  留下的空档）是「无数据」底色；有记录但用量为零的日期是「零用量」底色。
+- **刷新节奏**：日用量在配额刷新之后、锁外拉取，每 15 分钟最多一次；失败不影响
+  配额与托盘。当日为部分日，数值随刷新增长。
+- **不含按量计费**：「模型用量」页里按量计费 API Key 的 57M/98% 不会出现在这里；
+  与 Token Plan 是两套账。
+- **每日 Credits 拿不到**：Token Plan 用量接口只返回当前订阅周期的累计值，
+  没有按日拆分。热力图不改用本机 Credits 差分，避免漏掉未运行的时段。
 
 ## 启动与内存
 
@@ -156,6 +186,9 @@ bl auth login --console
 
 抓取失败时卡片保留上一次的百分比和窗口数据，同时显示错误和 Retry / Login 按钮。
 托盘图标变成灰色斜线。
+
+日用量抓取失败只写日志，保留上次的历史与热力图，不影响配额显示。
+`usage-history.json` 读写失败也不影响配额与托盘。
 
 连续失败会进入节流：默认跳过 5 轮再重试一次。点 "Reload config" 会清空节流状态，
 相当于一次干净的全部重试。

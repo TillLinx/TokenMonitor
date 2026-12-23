@@ -5,6 +5,8 @@ key.txt
 # 运行产物
 tokenmonitor.log
 tokenmonitor.log.*
+usage-history.json
+usage-history.json.tmp
 
 # Python 缓存
 __pycache__/

@@ -17,6 +17,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,19 @@ class Snapshot:
     raw: dict[str, Any] = field(default_factory=dict)
     # Active personal add-on package (用量包), when one exists.
     addon: dict[str, Any] | None = None
+
+
+@dataclass
+class DailyUsage:
+    """Token usage per local calendar day.
+
+    ``days`` maps "YYYY-MM-DD" to {"total", "input", "output", "cached"}.
+    The monitor gateway keeps at most the last 30 days.
+    """
+
+    ok: bool = False
+    error: str | None = None
+    days: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 # ---------- helpers ----------
@@ -157,6 +171,22 @@ _BAILIAN_ADDON_COMMODITY = {
     "domestic": "sfm_tokenplansoloaddon_public_cn",
     "international": "sfm_tokenplansoloaddon_public_intl",
 }
+_BAILIAN_MONITOR_API = (
+    "zeldaEasy.bailian-telemetry.platform-model.getModelMonitorDataWithOss"
+)
+# The console Token Plan usage-detail page calls the same monitor API with
+# this product mode; it scopes the series to Token Plan subscription traffic
+# (workspace_id="token-plan") and leaves out pay-as-you-go API-key usage.
+_BAILIAN_TP_PRODUCT_MODE = "TokenPlanPersonal"
+_BAILIAN_USAGE_FIELDS = {
+    "total_tokens": "total",
+    "input_tokens": "input",
+    "output_tokens": "output",
+    "cached_tokens": "cached",
+}
+# The telemetry gateway returns no series for ranges older than 30 days.
+_BAILIAN_DAILY_DAYS = 30
+_BAILIAN_DAILY_STEP_S = 86400
 _BAILIAN_MINT_HOST = {
     "cn-beijing": "modelstudio.cn-beijing.aliyuncs.com",
     "ap-southeast-1": "modelstudio.ap-southeast-1.aliyuncs.com",
@@ -402,6 +432,26 @@ def _bailian_window_title(count: int, unit: str) -> str:
     return f"{count} {unit.lower()}"
 
 
+def _bailian_session_values(cfg: dict[str, Any]) -> dict[str, Any]:
+    stored = _bailian_stored_config(cfg)
+    ak = str(cfg.get("access_key_id") or stored.get("access_key_id") or "")
+    sk = str(cfg.get("access_key_secret") or stored.get("access_key_secret") or "")
+    if _looks_like_placeholder(ak) or _looks_like_placeholder(sk):
+        ak = sk = ""
+    token = str(cfg.get("access_token") or stored.get("access_token") or "")
+    if _looks_like_placeholder(token):
+        token = ""
+    return {
+        "region": str(cfg.get("console_region") or stored.get("console_region") or "cn-beijing"),
+        "site": str(cfg.get("console_site") or stored.get("console_site") or "domestic"),
+        "switch_agent": stored.get("console_switch_agent"),
+        "ak": ak,
+        "sk": sk,
+        "security_token": cfg.get("security_token") or stored.get("security_token"),
+        "token": token,
+    }
+
+
 def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
     """Alibaba Cloud Bailian Token Plan (monthly Credits).
 
@@ -414,19 +464,13 @@ def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
     """
     if cfg.get("disabled"):
         return _unconfigured_snapshot("disabled")
-    stored = _bailian_stored_config(cfg)
-    region = str(cfg.get("console_region") or stored.get("console_region") or "cn-beijing")
-    site = str(cfg.get("console_site") or stored.get("console_site") or "domestic")
-    switch_agent = stored.get("console_switch_agent")
-
-    ak = str(cfg.get("access_key_id") or stored.get("access_key_id") or "")
-    sk = str(cfg.get("access_key_secret") or stored.get("access_key_secret") or "")
-    if _looks_like_placeholder(ak) or _looks_like_placeholder(sk):
-        ak = sk = ""
-    security_token = cfg.get("security_token") or stored.get("security_token")
-    token = str(cfg.get("access_token") or stored.get("access_token") or "")
-    if _looks_like_placeholder(token):
-        token = ""
+    values = _bailian_session_values(cfg)
+    region = values["region"]
+    site = values["site"]
+    switch_agent = values["switch_agent"]
+    ak, sk = values["ak"], values["sk"]
+    security_token = values["security_token"]
+    token = values["token"]
 
     mint_error: str | None = None
     if ak and sk:
@@ -519,6 +563,104 @@ def fetch_bailian_token_plan(cfg: dict[str, Any], timeout: float) -> Snapshot:
             if w["pct"] is not None
         ],
     )
+
+
+def _bailian_daily_once(
+    values: dict[str, Any], token: str, timeout: float, days: int,
+) -> tuple[dict[str, dict[str, float]] | None, str | None]:
+    now = datetime.now().astimezone()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = midnight - timedelta(days=max(1, days) - 1)
+    req = {
+        "productMode": _BAILIAN_TP_PRODUCT_MODE,
+        "metricFilters": [{"metricName": "model_usage", "aggMethod": "sum"}],
+        "startTime": int(start.timestamp() * 1000),
+        "endTime": int(now.timestamp() * 1000),
+        "step": _BAILIAN_DAILY_STEP_S,
+    }
+    try:
+        payload = _bailian_console_call(
+            _BAILIAN_MONITOR_API, {"reqDTO": req}, token,
+            values["region"], values["site"], values["switch_agent"], timeout,
+        )
+    except Exception as exc:
+        return None, safe_err(exc)
+    err = _bailian_error(payload)
+    if err:
+        return None, err
+    body = _bailian_unwrap(payload)
+    series = body.get("originData") if isinstance(body, dict) else None
+
+    step_ms = _BAILIAN_DAILY_STEP_S * 1000
+    days_map: dict[str, dict[str, float]] = {}
+    for item in series if isinstance(series, list) else []:
+        if not isinstance(item, dict) or item.get("metricName") != "model_usage":
+            continue
+        usage_type = (item.get("labels") or {}).get("usage_type")
+        key = _BAILIAN_USAGE_FIELDS.get(str(usage_type))
+        if key is None:
+            continue
+        for point in item.get("points") or []:
+            ts = _to_float(point.get("timestamp"))
+            value = _to_float(point.get("value"))
+            if ts is None or value is None:
+                continue
+            # A point's timestamp marks the end of its step bucket, so the
+            # day it reports is the local date the bucket starts on.
+            day = datetime.fromtimestamp((ts - step_ms) / 1000.0).strftime("%Y-%m-%d")
+            days_map.setdefault(day, {})[key] = max(0.0, value)
+    return days_map, None
+
+
+def fetch_bailian_daily_usage(
+    cfg: dict[str, Any], timeout: float = 10.0, days: int = _BAILIAN_DAILY_DAYS,
+) -> DailyUsage:
+    """Daily Token Plan token totals from the Console telemetry gateway.
+
+    Same endpoint and auth as the quota fetch, scoped with
+    ``productMode=TokenPlanPersonal`` (what the console Token Plan usage-detail
+    page uses). It only contains Token Plan subscription traffic; pay-as-you-go
+    API-key traffic is excluded. Cached input tokens are part of ``input`` (and
+    ``total``) alongside the separate ``cached`` series; ``output`` is separate.
+    """
+    if cfg.get("disabled"):
+        return DailyUsage(error="disabled")
+    values = _bailian_session_values(cfg)
+    token = values["token"]
+    mint_error: str | None = None
+    if values["ak"] and values["sk"]:
+        try:
+            token = _bailian_minted_token(
+                values["ak"], values["sk"], values["region"],
+                values["security_token"], timeout,
+            )
+        except Exception as exc:
+            mint_error = safe_err(exc)
+            if not token:
+                return DailyUsage(error=mint_error)
+    if not token:
+        return DailyUsage(
+            error=mint_error or "no Bailian console session; run: bl auth login --console",
+        )
+
+    try:
+        days_map, err = _bailian_daily_once(values, token, timeout, days)
+    except Exception as exc:
+        return DailyUsage(error=safe_err(exc))
+    if err and "session expired" in err and values["ak"] and values["sk"] and not mint_error:
+        try:
+            token = _bailian_minted_token(
+                values["ak"], values["sk"], values["region"],
+                values["security_token"], timeout, force=True,
+            )
+            days_map, err = _bailian_daily_once(values, token, timeout, days)
+        except Exception as exc:
+            mint_error = safe_err(exc)
+    if err:
+        if mint_error:
+            err = f"{err} (AccessKey refresh: {mint_error})"
+        return DailyUsage(error=err)
+    return DailyUsage(ok=True, days=days_map or {})
 
 
 def fetch(cfg: dict[str, Any], timeout: float = 10.0) -> Snapshot:

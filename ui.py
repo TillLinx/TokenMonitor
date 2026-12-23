@@ -3,7 +3,7 @@
 The card is a borderless topmost window drawn with Pillow and blitted through
 GDI. It deliberately uses no browser engine: a WebView2 card costs seconds of
 first-open latency and hundreds of megabytes of resident memory, and none of
-that is released while the window stays hidden. A 364x261 bitmap card opens
+that is released while the window stays hidden. A 364x414 bitmap card opens
 instantly and keeps the process near its tray-only footprint.
 
 The page-style state API is preserved (``state()``), so the tray code and tests
@@ -14,12 +14,13 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import logging
+import math
 import re
 import threading
 import time
 import webbrowser
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +31,6 @@ from providers import ALERT_PCT, WARN_PCT
 log = logging.getLogger("tokenmonitor")
 
 CARD_WIDTH = 364
-CARD_HEIGHT = 261
-# Measured by dragging the real window on the user's display: the window
-# left/top sits 363px left of the work-area right and 259px above its
-# bottom, so the visible card ends flush with the screen/taskbar edge.
-ANCHOR_RIGHT_GAP = 363
-ANCHOR_BOTTOM_GAP = 259
 DEFAULT_DETAILS_URL = (
     "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal?commonbuy=1"
 )
@@ -57,18 +52,50 @@ _WHITE = (255, 255, 255)
 _AMBER = (245, 158, 11)
 _RED = (239, 68, 68)
 _INFO = (94, 234, 212)
+# Heatmap: no-data cells, then in-coverage zero usage followed by four
+# usage levels (same teal hue, rising lightness; top level is the card mint).
+_HEAT_EMPTY = (33, 39, 38)
+_HEAT_LEVELS = (
+    (44, 54, 52),
+    (33, 80, 67),
+    (45, 126, 104),
+    (68, 178, 145),
+    _MINT,
+)
+_HEAT_CURSOR = (190, 200, 196)
 
 _PAD_X = 20
 _CONTENT_TOP = 75
 _CONTENT_W = 324
 _CONTENT_H = 120
 _CONTENT_BOTTOM = _CONTENT_TOP + _CONTENT_H
-_FOOTER_TOP = 207
+_SEGMENTS = 40
+_SEG_GAP = 3
+
+# Fixed heatmap band between the scrollable content and the footer. The
+# 20-week grid fills the content width exactly, so its left/right margins
+# match the text column above (_PAD_X on both sides).
+_HEAT_WEEKS = 20
+_HEAT_CELL = 10.5
+_HEAT_GAP = 6
+_HEAT_STRIDE = _HEAT_CELL + _HEAT_GAP
+_HEAT_GRID_W = _CONTENT_W
+_HEAT_GRID_H = 110
+_HEAT_X = _PAD_X
+_HEAT_LINE_Y = _CONTENT_BOTTOM + 10
+_HEAT_HEADER_Y = _HEAT_LINE_Y + 17
+_HEAT_TOP = _HEAT_HEADER_Y + 6
+_HEAT_LABELS_Y = _HEAT_TOP + _HEAT_GRID_H + 14
+_FOOTER_TOP = _HEAT_LABELS_Y + 10
 _FOOTER_H = 40
 _DETAILS_LEFT = 70
 _DETAILS_RIGHT = CARD_WIDTH - _PAD_X
-_SEGMENTS = 40
-_SEG_GAP = 3
+CARD_HEIGHT = _FOOTER_TOP + _FOOTER_H + 14
+# Measured by dragging the real window on the user's display: the window
+# right/bottom sits 1px/2px past the work-area edge, so the visible card
+# ends flush with the screen/taskbar edge.
+ANCHOR_RIGHT_GAP = CARD_WIDTH - 1
+ANCHOR_BOTTOM_GAP = CARD_HEIGHT - 2
 
 # Shapes are drawn at 2x and downsampled, so rounded corners and 1px
 # strokes stay smooth at the exact 96-DPI card size.
@@ -263,12 +290,177 @@ def _draw_dot(layer: ImageDraw.ImageDraw, cx: float, cy: float,
     _ellipse(layer, (cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5), fill=color)
 
 
+# ---------- heatmap ----------
+
+def _fmt_tokens(value: float) -> str:
+    if value >= 999_500:
+        text = f"{value / 1_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{text}M"
+    if value >= 999.5:
+        text = f"{value / 1000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}K"
+    return f"{int(round(value))}"
+
+
+def _heat_level(value: float, max_value: float) -> int:
+    if value <= 0 or max_value <= 0:
+        return 0
+    # Square-root spacing keeps single small days visible next to a peak.
+    ratio = math.sqrt(value / max_value)
+    if ratio <= 0.25:
+        return 1
+    if ratio <= 0.5:
+        return 2
+    if ratio <= 0.75:
+        return 3
+    return 4
+
+
+def _short_day(day: date, today: date) -> str:
+    text = f"{day.strftime('%b')} {day.day}"
+    if day.year != today.year:
+        text += f", {day.year}"
+    return text
+
+
+def _cache_hit_pct(daily: dict[str, Any], today: date) -> float | None:
+    first = (today - timedelta(days=29)).isoformat()
+    last = today.isoformat()
+    inputs = cached = 0.0
+    for day, entry in daily.items():
+        if not isinstance(entry, dict) or not (first <= str(day) <= last):
+            continue
+        inputs += float(entry.get("input") or 0.0)
+        cached += float(entry.get("cached") or 0.0)
+    if inputs <= 0:
+        return None
+    return cached / inputs * 100.0
+
+
+def _draw_heatmap(img: Image.Image, state: dict[str, Any],
+                  hot_day: str | None) -> list[tuple[int, int, int, int, str]]:
+    """Draw the fixed daily-token heatmap band; returns card-space hit rects."""
+    draw = ImageDraw.Draw(img)
+    daily = state.get("daily") or {}
+    if not isinstance(daily, dict):
+        daily = {}
+    today = date.today()
+    this_monday = today - timedelta(days=today.weekday())
+    first_monday = this_monday - timedelta(weeks=_HEAT_WEEKS - 1)
+
+    entries: dict[tuple[int, int], tuple[date, dict[str, Any] | None, float]] = {}
+    max_total = 0.0
+    for col in range(_HEAT_WEEKS):
+        for row in range(7):
+            day = first_monday + timedelta(days=col * 7 + row)
+            entry = daily.get(day.isoformat()) if day <= today else None
+            entry = entry if isinstance(entry, dict) else None
+            total = float(entry.get("total") or 0.0) if entry is not None else 0.0
+            entries[(col, row)] = (day, entry, total)
+            if entry is not None and total > max_total:
+                max_total = total
+
+    patch = Image.new("RGB", (_HEAT_GRID_W * _S, _HEAT_GRID_H * _S), _BG)
+    pd = ImageDraw.Draw(patch)
+    cell2 = int(round(_HEAT_CELL * _S))
+    stride2 = int(round(_HEAT_STRIDE * _S))
+    cells: list[tuple[int, int, int, int, str]] = []
+    for (col, row), (day, entry, total) in entries.items():
+        x0 = col * stride2
+        y0 = row * stride2
+        color = (
+            _HEAT_LEVELS[_heat_level(total, max_total)]
+            if entry is not None else _HEAT_EMPTY
+        )
+        box = (x0, y0, x0 + cell2 - 1, y0 + cell2 - 1)
+        pd.rounded_rectangle(box, radius=3 * _S, fill=color)
+        iso = day.isoformat()
+        if day <= today:
+            cx0 = _HEAT_X + int(round(col * _HEAT_STRIDE))
+            cy0 = _HEAT_TOP + int(round(row * _HEAT_STRIDE))
+            cx1 = min(
+                _HEAT_X + int(round((col + 1) * _HEAT_STRIDE)) - 1,
+                _HEAT_X + _HEAT_GRID_W - 1,
+            )
+            cy1 = min(
+                _HEAT_TOP + int(round((row + 1) * _HEAT_STRIDE)) - 1,
+                _HEAT_TOP + _HEAT_GRID_H - 1,
+            )
+            cells.append((cx0, cy0, cx1, cy1, iso))
+        if hot_day == iso:
+            pd.rounded_rectangle(box, radius=3 * _S, outline=_HEAT_CURSOR, width=_S)
+    img.paste(
+        patch.resize((_HEAT_GRID_W, _HEAT_GRID_H), Image.Resampling.BOX),
+        (_HEAT_X, _HEAT_TOP),
+    )
+
+    f11 = _font("regular", 11)
+    f12s = _font("semibold", 12)
+    draw.line(
+        [(_PAD_X, _HEAT_LINE_Y), (CARD_WIDTH - _PAD_X, _HEAT_LINE_Y)],
+        fill=(51, 51, 51), width=1,
+    )
+
+    if hot_day:
+        try:
+            day = date.fromisoformat(str(hot_day))
+        except ValueError:
+            day = None
+        if day is not None:
+            left_text = _short_day(day, today)
+            iso = day.isoformat()
+            entry = daily.get(iso) if isinstance(daily.get(iso), dict) else None
+            if entry is None or day > today:
+                right_text = "No data"
+            elif float(entry.get("total") or 0.0) <= 0:
+                right_text = "No usage"
+            else:
+                total = float(entry.get("total") or 0.0)
+                right_text = f"{_fmt_tokens(total)} tokens"
+                inputs = float(entry.get("input") or 0.0)
+                cached = float(entry.get("cached") or 0.0)
+                if inputs > 0:
+                    right_text += f" · cache hit {cached / inputs * 100:.0f}%"
+        else:
+            hot_day = None
+    if not hot_day:
+        left_text = "Daily tokens"
+        hit = _cache_hit_pct(daily, today)
+        right_text = f"30d cache hit {hit:.0f}%" if hit is not None else "Cache hit —"
+    draw.text((_PAD_X - 1, _HEAT_HEADER_Y), left_text, font=f12s, fill=_HEAD, anchor="ls")
+    draw.text((CARD_WIDTH - _PAD_X, _HEAT_HEADER_Y), right_text, font=f11, fill=_MUTED, anchor="rs")
+
+    labels: list[tuple[int, str]] = []
+    seen: set[tuple[int, int]] = set()
+    for col in range(_HEAT_WEEKS):
+        monday = first_monday + timedelta(days=col * 7)
+        for offset in range(7):
+            day = monday + timedelta(days=offset)
+            if day > today:
+                break
+            key = (day.year, day.month)
+            if day.day == 1 and key not in seen:
+                seen.add(key)
+                labels.append((col, day.strftime("%b")))
+    if not labels or labels[0][0] >= 3:
+        key = (first_monday.year, first_monday.month)
+        if key not in seen:
+            labels.insert(0, (0, first_monday.strftime("%b")))
+    for col, label in labels:
+        draw.text(
+            (int(round(_HEAT_X + col * _HEAT_STRIDE)), _HEAT_LABELS_Y),
+            label, font=f11, fill=_MUTED, anchor="ls",
+        )
+    return cells
+
+
 @dataclass
 class CardImage:
     image: Image.Image
     content_height: int
     action_rect: tuple[int, int, int, int] | None = None
     action_kind: str | None = None
+    heat_cells: list[tuple[int, int, int, int, str]] = field(default_factory=list)
 
 
 # ---------- card renderer ----------
@@ -403,7 +595,7 @@ def _draw_arrow(layer: ImageDraw.ImageDraw) -> None:
 
 
 def render_card(state: dict[str, Any], hover: str | None = None,
-                scroll: int = 0) -> CardImage:
+                scroll: int = 0, hot_day: str | None = None) -> CardImage:
     """Render the card to an RGB image plus the scrollable layout metadata."""
     img = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), _BG)
     d = ImageDraw.Draw(img)
@@ -426,7 +618,7 @@ def render_card(state: dict[str, Any], hover: str | None = None,
         arrow_w, gap = 9, 6
         details_start = (_DETAILS_LEFT + _DETAILS_RIGHT) / 2 - (text_w + gap + arrow_w) / 2
         ax = int(round(details_start + text_w + gap))
-        _paste(img, ax, 222, 11, 12, _draw_arrow,
+        _paste(img, ax, _FOOTER_TOP + 15, 11, 12, _draw_arrow,
                bg=_MINT_HOVER if hover == "details" else _MINT)
 
     # Header and provider row.
@@ -447,9 +639,11 @@ def render_card(state: dict[str, Any], hover: str | None = None,
     content, needed, action_rect, action_kind = _content(state, hover, scroll)
     img.paste(content, (_PAD_X, _CONTENT_TOP))
 
+    heat_cells = _draw_heatmap(img, state, hot_day)
+
     # Footer label.
     if details_label is not None:
-        d.text((details_start, 233), details_label, font=_font("semibold", 13),
+        d.text((details_start, _FOOTER_TOP + 26), details_label, font=_font("semibold", 13),
                fill=_DARK, anchor="ls")
 
     action_rect_card = None
@@ -457,7 +651,7 @@ def render_card(state: dict[str, Any], hover: str | None = None,
         top = _CONTENT_TOP + action_rect[1] - scroll
         action_rect_card = (_PAD_X, top, _PAD_X + action_rect[2], top + (action_rect[3] - action_rect[1]))
 
-    return CardImage(img, needed, action_rect_card, action_kind)
+    return CardImage(img, needed, action_rect_card, action_kind, heat_cells)
 
 
 # ---------- Win32 window ----------
@@ -604,6 +798,8 @@ class UsageWindow:
         self._action_kind: str | None = None
         self._tracking = False
         self._has_details = False
+        self._hot_day: str | None = None
+        self._heat_cells: list[tuple[int, int, int, int, str]] = []
         self._hand = _user32.LoadCursorW(None, ctypes.c_void_p(_IDC_HAND))
         self._wndproc = _WNDPROC(self._on_message)
         self._class_name = "TokenMonitorCard"
@@ -670,6 +866,7 @@ class UsageWindow:
             return
         self._scroll = 0
         self._hover = None
+        self._hot_day = None
         self._tracking = False
         self._img = self._render()
         self._position()
@@ -767,14 +964,15 @@ class UsageWindow:
     # ----- rendering -----
     def _render(self) -> Image.Image:
         state = self.state()
-        result = render_card(state, self._hover, self._scroll)
+        result = render_card(state, self._hover, self._scroll, self._hot_day)
         max_scroll = max(0, result.content_height - _CONTENT_H)
         if self._scroll > max_scroll:
             self._scroll = max_scroll
-            result = render_card(state, self._hover, self._scroll)
+            result = render_card(state, self._hover, self._scroll, self._hot_day)
         self._needed = result.content_height
         self._action_rect = result.action_rect
         self._action_kind = result.action_kind
+        self._heat_cells = result.heat_cells
         self._has_details = bool(state.get("hasDetails"))
         return result.image
 
@@ -784,14 +982,21 @@ class UsageWindow:
             _user32.InvalidateRect(self._hwnd, None, True)
 
     def _hover_at(self, x: int, y: int) -> str | None:
-        if 16 <= x <= 64 and 203 <= y <= 251:
+        if 16 <= x <= 64 and _FOOTER_TOP - 4 <= y <= _FOOTER_TOP + 44:
             return "refresh"
-        if self._has_details and _DETAILS_LEFT <= x <= _DETAILS_RIGHT and 207 <= y <= 247:
+        if self._has_details and _DETAILS_LEFT <= x <= _DETAILS_RIGHT \
+                and _FOOTER_TOP <= y <= _FOOTER_TOP + _FOOTER_H:
             return "details"
         rect = self._action_rect
         if rect is not None and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] \
                 and _CONTENT_TOP <= y <= _CONTENT_BOTTOM:
             return "action"
+        return None
+
+    def _heat_day_at(self, x: int, y: int) -> str | None:
+        for x0, y0, x1, y1, day in self._heat_cells:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return day
         return None
 
     # ----- actions -----
@@ -886,6 +1091,7 @@ class UsageWindow:
             "loginRunning": bool(getattr(app, "_bailian_login_running", False)),
             "loginError": getattr(app, "_bailian_login_error", None),
             "hasDetails": bool(self._details_url()),
+            "daily": getattr(app, "daily_usage", None) or {},
         }
 
     def _configured_name(self) -> str | None:
@@ -920,7 +1126,9 @@ class UsageWindow:
                 self._invalidate()
                 return 0
             if msg == _WM_MOUSEMOVE:
-                hover = self._hover_at(_lo(lparam), _hi(lparam))
+                x, y = _lo(lparam), _hi(lparam)
+                hover = self._hover_at(x, y)
+                hot = None if hover is not None else self._heat_day_at(x, y)
                 if not self._tracking:
                     track = _TRACKMOUSEEVENT()
                     track.cbSize = ctypes.sizeof(_TRACKMOUSEEVENT)
@@ -928,14 +1136,16 @@ class UsageWindow:
                     track.hwndTrack = hwnd
                     _user32.TrackMouseEvent(ctypes.byref(track))
                     self._tracking = True
-                if hover != self._hover:
+                if hover != self._hover or hot != self._hot_day:
                     self._hover = hover
+                    self._hot_day = hot
                     self._invalidate()
                 return 0
             if msg == _WM_MOUSELEAVE:
                 self._tracking = False
-                if self._hover is not None:
+                if self._hover is not None or self._hot_day is not None:
                     self._hover = None
+                    self._hot_day = None
                     self._invalidate()
                 return 0
             if msg == _WM_SETCURSOR:

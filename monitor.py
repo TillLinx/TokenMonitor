@@ -47,7 +47,9 @@ LOGIN_TIMEOUT_S = 300.0
 # Daily token totals come from the telemetry gateway; a slow cadence keeps
 # the extra requests negligible. Quota polling stays on refresh_interval.
 DAILY_REFRESH_S = 900.0
-HISTORY_MAX_DAYS = 366
+# Keep local history to the same one-month window the gateway serves, so the
+# history file cannot grow on disk.
+HISTORY_MAX_DAYS = 30
 # Bump/mark the data source in usage-history.json so days from an older
 # source (e.g. the unscoped monitor series) are not mixed with Token Plan data.
 HISTORY_SOURCE = "bailian_token_plan_personal"

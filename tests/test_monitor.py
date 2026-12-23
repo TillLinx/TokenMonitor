@@ -185,7 +185,7 @@ def test_merge_daily_keeps_older_days_and_stores_zero_days(monkeypatch):
         stale_day: {"total": 50.0, "input": 20.0, "output": 30.0, "cached": 5.0},
         zero_day: _zeros(),
     })
-    assert app.daily_usage[old_day]["total"] == 10.0
+    assert old_day not in app.daily_usage
     assert app.daily_usage[stale_day]["total"] == 50.0
     assert app.daily_usage[zero_day] == _zeros()
     assert saved and saved[-1] == app.daily_usage
